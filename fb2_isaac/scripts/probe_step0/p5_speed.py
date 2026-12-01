@@ -573,14 +573,18 @@ def run_probe(cfg: Dict[str, Any], args: argparse.Namespace, out_dir: Path) -> D
         lib_path = common.load_motion_library(stage, root, cfg)
 
         # ---- Characters ----
-        names = [str(c) for c in cfg["assets"]["characters"][:n_chars]]
+        entries = [str(c) for c in cfg["assets"]["characters"][:n_chars]]
+        names = [e.split("/")[0] for e in entries]
+        urls = [(f"{root}/{cfg['assets']['characters_dir'].strip('/')}/{e}" if "/" in e
+                 else common.resolve_character_url(root, e, cfg)) for e in entries]
+        result["character_urls"] = urls
         if len(names) < n_chars:
             raise RuntimeError(f"only {len(names)} characters configured, N = {n_chars} requested")
         lanes = make_lanes(n_chars, crowd_cfg)
         char_prims = []
         for i, name in enumerate(names):
             prim = stage.DefinePrim(f"/World/Walker_{i:02d}", "Xform")
-            prim.GetPayloads().AddPayload(common.resolve_character_url(root, name, cfg))
+            prim.GetPayloads().AddPayload(urls[i])
             common.add_semantic_label(prim, f"person_{i}")
             char_prims.append(prim)
         t_load0 = time.perf_counter()

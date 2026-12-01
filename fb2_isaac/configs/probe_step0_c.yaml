@@ -59,7 +59,8 @@ assets:
   characters_dir: "Isaac/People/Characters/"
   motion_library: "Isaac/People/MotionLibrary/HumanMotionLibrary.usd"
   go2_usd: "Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd"
-  # Step 0 P1 adult list (F_Business_02 first); the first N are used.
+  # Step 0 P1 adult list (F_Business_02 first); the first N are used. The original_* folders hold a USD file
+  # without the "original_" prefix, so they are given as "<folder>/<file>.usd" (relative to characters_dir).
   characters:
     - "F_Business_02"
     - "F_Medical_01"
@@ -71,17 +72,17 @@ assets:
     - "male_adult_construction_03"
     - "male_adult_construction_05_new"
     - "male_adult_police_04"
-    - "original_female_adult_business_02"
-    - "original_female_adult_medical_01"
-    - "original_female_adult_police_01"
-    - "original_female_adult_police_02"
-    - "original_female_adult_police_03"
-    - "original_male_adult_construction_01"
-    - "original_male_adult_construction_02"
-    - "original_male_adult_construction_03"
-    - "original_male_adult_construction_05"
-    - "original_male_adult_medical_01"
-    - "original_male_adult_police_04"
+    - "original_female_adult_business_02/female_adult_business_02.usd"
+    - "original_female_adult_medical_01/female_adult_medical_01.usd"
+    - "original_female_adult_police_01/female_adult_police_01.usd"
+    - "original_female_adult_police_02/female_adult_police_02.usd"
+    - "original_female_adult_police_03/female_adult_police_03.usd"
+    - "original_male_adult_construction_01/male_adult_construction_01.usd"
+    - "original_male_adult_construction_02/male_adult_construction_02.usd"
+    - "original_male_adult_construction_03/male_adult_construction_03.usd"
+    - "original_male_adult_construction_05/male_adult_construction_05.usd"
+    - "original_male_adult_medical_01/male_adult_medical_01.usd"
+    - "original_male_adult_police_04/male_adult_police_04.usd"
 
 navmesh:                  # centimetres (omni.anim.navigation.core units), same as Part A
   agentMaxFloorSlope: 20.0
