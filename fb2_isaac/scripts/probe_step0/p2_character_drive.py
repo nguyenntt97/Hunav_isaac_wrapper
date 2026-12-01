@@ -402,17 +402,12 @@ def _run_behavior_scenario(
         if fidx % crowd_stride == 0:
             if scenario == "turn180":
                 if fidx == 0:
-                    # Command character to face -X (180 deg from initial +X)
-                    if hasattr(agent, "look_at"):
-                        try:
-                            agent.look_at(carb.Float3(-3.0, 0.0, 1.5))
-                            turn180_method = "agent.look_at((-3, 0, 1.5))"
-                        except Exception as exc:
-                            turn180_method = f"look_at_failed({exc}); fallback_move_to"
-                            agent.set_speed(0.4)
-                            agent.move_to(carb.Float3(-0.3, 0.0, 0.0), True)
-                    else:
-                        turn180_method = "move_to((-0.3, 0, 0), auto_brake=True)"
+                    # IBehaviorAgent.idle(facing=direction) performs an in-place turn to face -X
+                    try:
+                        agent.idle(carb.Float3(-1.0, 0.0, 0.0))
+                        turn180_method = "agent.idle(facing=(-1, 0, 0))"
+                    except Exception as exc:
+                        turn180_method = f"idle_facing_failed({exc}); fallback_move_to"
                         agent.set_speed(0.4)
                         agent.move_to(carb.Float3(-0.3, 0.0, 0.0), True)
             else:
