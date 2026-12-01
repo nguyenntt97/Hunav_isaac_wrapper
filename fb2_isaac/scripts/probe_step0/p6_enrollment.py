@@ -243,8 +243,7 @@ def _run_option_i_apose(
     for fidx in range(n_frames):
         yaw_deg = 360.0 * (fidx / float(n_frames))
         r_attr.Set(Gf.Vec3f(0.0, 0.0, yaw_deg))
-        app.update()
-        rep.orchestrator.step()
+        rep.orchestrator.step(delta_time=1.0 / float(fps), pause_timeline=False)
 
         rgb = np.asarray(ann_rgb.get_data())[..., :3].astype(np.uint8)
         seg_img, id_map = common.parse_instance_segmentation(ann_seg.get_data())
@@ -382,8 +381,7 @@ def _run_option_ii_circle(
             goal = np.array([cx + rad * math.cos(ang_next), rad * math.sin(ang_next)])
             agent.set_speed(spd)
             agent.move_to(carb.Float3(float(goal[0]), float(goal[1]), 0.0), False)
-        app.update()
-        rep.orchestrator.step()
+        rep.orchestrator.step(delta_time=1.0 / float(fps), pause_timeline=False)
 
         rgb = np.asarray(ann_rgb.get_data())[..., :3].astype(np.uint8)
         seg_img, id_map = common.parse_instance_segmentation(ann_seg.get_data())

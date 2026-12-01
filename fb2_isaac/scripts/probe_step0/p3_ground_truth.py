@@ -200,8 +200,7 @@ def main() -> int:
                     carb.Float3(float(pos[0] + v_cmd[0] * tau), float(pos[1] + v_cmd[1] * tau), 0.0),
                     False,
                 )
-            app.update()
-            rep.orchestrator.step()
+            rep.orchestrator.step(delta_time=1.0 / float(fps), pause_timeline=False)
 
             wt2 = agent.get_world_translation()
             wr2 = agent.get_world_rotation()

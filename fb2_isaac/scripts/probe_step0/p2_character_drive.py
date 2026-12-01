@@ -372,9 +372,13 @@ def _run_behavior_scenario(
     n_frames = int(round(dur * fps))
 
     # Reset character at origin facing +X
+    import omni.timeline
+
+    timeline = omni.timeline.get_timeline_interface()
     agent.teleport(carb.Float3(0.0, 0.0, 0.0), carb.Float3(1.0, 0.0, 0.0))
     for _ in range(10):
-        app.update()
+        rep.orchestrator.step(delta_time=dt, pause_timeline=False)
+    t_sim0 = float(timeline.get_current_time())
 
     times: List[float] = []
     actual_xyz: List[List[float]] = []
@@ -387,7 +391,7 @@ def _run_behavior_scenario(
     was_moving = False
 
     for fidx in range(n_frames):
-        t = fidx * dt
+        t = float(timeline.get_current_time()) - t_sim0
         wt = agent.get_world_translation()
         wr = agent.get_world_rotation()  # (x, y, z, w)
         pos = np.array([float(wt[0]), float(wt[1]), float(wt[2])], dtype=np.float64)
@@ -431,22 +435,23 @@ def _run_behavior_scenario(
                         agent.move_to(carb.Float3(float(pos[0]), float(pos[1]), float(pos[2])), True)
                     was_moving = False
 
-        app.update()
-        rep.orchestrator.step()
+        rep.orchestrator.step(delta_time=dt, pause_timeline=False)
+        t_post = float(timeline.get_current_time()) - t_sim0
 
         # Record post-step Fabric pose & joints
         wt2 = agent.get_world_translation()
         wr2 = agent.get_world_rotation()
         pos2 = [float(wt2[0]), float(wt2[1]), float(wt2[2])]
         yaw2 = common.quat_xyzw_to_yaw([wr2[0], wr2[1], wr2[2], wr2[3]])
+        p_ref2, _ = reference_pose_and_vel(scenario, t_post, p2_cfg)
         jnames, jpts = common.extract_agent_world_joints(agent, skeleton_prim)
         if not joint_names:
             joint_names = jnames
 
-        times.append(t)
+        times.append(t_post)
         actual_xyz.append(pos2)
         actual_yaw.append(yaw2)
-        ref_xy.append([float(p_ref[0]), float(p_ref[1])])
+        ref_xy.append([float(p_ref2[0]), float(p_ref2[1])])
         joints_seq.append(jpts)
         frames_rgb.append(np.asarray(ann_rgb.get_data())[..., :3].astype(np.uint8))
 
@@ -694,8 +699,7 @@ def _run_method_b(
 
             t_attr.Set(Gf.Vec3d(float(pos[0]), float(pos[1]), float(pos[2])))
             r_attr.Set(Gf.Vec3f(0.0, 0.0, math.degrees(yaw)))
-            app.update()
-            rep.orchestrator.step()
+            rep.orchestrator.step(delta_time=dt, pause_timeline=False)
 
             jnames, jpts = common.extract_usd_skel_world_joints(stage, skelroot, skeleton)
             if not joint_names:
