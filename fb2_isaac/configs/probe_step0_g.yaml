@@ -49,9 +49,9 @@ camera:
   # Walking camera height target = 0.43 m AGL (offset = 0.43 - h_walk measured on straight_0p5).
   target_walking_height_m: 0.43
   initial_walking_base_z_m: 0.326
-  calibrated_mount_z_m: null
-  measured_walking_base_z_m: null
-  measured_standing_base_z_m: null
+  calibrated_mount_z_m: 0.1085
+  measured_walking_base_z_m: 0.3215
+  measured_standing_base_z_m: 0.3521
   pitch_up_deg: 9.67
   roll_deg: 0.0
 
