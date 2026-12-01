@@ -1,0 +1,141 @@
+# Step 0 Part C probe configuration: P5 wall-time per rendered frame with N characters
+# (omni.anim.behavior.core) + a physics Go2 (200 Hz, [7, 7, 6] steps per frame) + 4 annotators,
+# plus a per-frame character jump check. Generic Isaac Sim 6.2 contract (DESIGN.md).
+#
+# The stage block reuses the Part A P2 stage (Mesh floor + straight Mesh wall + navmesh; common.py).
+
+sim:
+  headless: true
+  multi_gpu: false
+  active_gpu: 0
+  render_hz: 30
+  crowd_hz: 10            # crowd decision every 3rd rendered frame
+
+stage:
+  floor_min_xy: [-15.0, -15.0]
+  floor_max_xy: [15.0, 15.0]
+  floor_z: 0.0
+  floor_cell_m: 2.0
+  floor_static_friction: 1.0
+  floor_dynamic_friction: 1.0
+  floor_restitution: 0.0
+  wall:
+    x_min: -12.0
+    x_max: 12.0
+    y_min: 4.5
+    y_max: 4.75
+    z_min: 0.0
+    z_max: 3.5
+
+camera:
+  width: 640
+  height: 480
+  fx: 608.4176
+  fy: 608.2731
+  cx: 324.5126
+  cy: 250.7906
+  horizontal_aperture_mm: 20.955
+  clip_near_m: 0.05
+  clip_far_m: 100.0
+  mount_x_m: 0.23
+  mount_y_m: 0.0
+  # DESIGN.md §4.3: the WALKING camera is 0.43 m above the floor. The local mount height on the base link
+  # is height_above_floor_m - walking_base_z_m. walking_base_z_m = shipped 6.2 policy at 0.5 m/s
+  # (Step 0 P8). The camera height does not change the cost of any timed stage.
+  height_above_floor_m: 0.43
+  walking_base_z_m: 0.147
+  pitch_up_deg: 9.67
+  roll_deg: 0.0
+
+external_camera:          # visual run only (never in the timed loop)
+  width: 960
+  height: 540
+  focal_length_mm: 18.0
+  horizontal_aperture_mm: 20.955
+  eye: [-9.0, -9.5, 5.0]
+  target: [4.0, 0.0, 0.6]
+
+assets:
+  characters_dir: "Isaac/People/Characters/"
+  motion_library: "Isaac/People/MotionLibrary/HumanMotionLibrary.usd"
+  go2_usd: "Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd"
+  # Step 0 P1 adult list (F_Business_02 first); the first N are used.
+  characters:
+    - "F_Business_02"
+    - "F_Medical_01"
+    - "M_Medical_01"
+    - "female_adult_police_01_new"
+    - "female_adult_police_02"
+    - "female_adult_police_03_new"
+    - "male_adult_construction_01_new"
+    - "male_adult_construction_03"
+    - "male_adult_construction_05_new"
+    - "male_adult_police_04"
+    - "original_female_adult_business_02"
+    - "original_female_adult_medical_01"
+    - "original_female_adult_police_01"
+    - "original_female_adult_police_02"
+    - "original_female_adult_police_03"
+    - "original_male_adult_construction_01"
+    - "original_male_adult_construction_02"
+    - "original_male_adult_construction_03"
+    - "original_male_adult_construction_05"
+    - "original_male_adult_medical_01"
+    - "original_male_adult_police_04"
+
+navmesh:                  # centimetres (omni.anim.navigation.core units), same as Part A
+  agentMaxFloorSlope: 20.0
+  agentMaxRadius: 50.0
+  agentMaxStepHeight: 25.0
+  agentMinHeight: 200.0
+  agentMinIslandRadius: 500.0
+  agentMinRadius: 20.0
+  agentSamplingDistance: 20.0
+  excludeRigidBodies: true
+  volume_padding_xy_m: 2.0
+  volume_height_m: 6.0
+
+robot:
+  prim_path: "/World/Go2"
+  spawn_pos: [-6.0, 0.0, 0.45]
+  spawn_quat_wxyz: [1.0, 0.0, 0.0, 0.0]
+  command: [0.5, 0.0, 0.0]      # body frame vx, vy, wz
+  settle_s: 1.5                  # zero command before the first frame
+
+timing:
+  physics_hz: 200
+  render_cadence: [7, 7, 6]
+  # "frame_step": per frame, n x world.step(render=False) (physics + policy), then world.render() with the Kit
+  #   loop step size set to n * physics_dt, so the timeline (behavior.core) advances by the true frame time.
+  # "p8_style": the Step 0 P8 pattern (rendering_dt = physics_dt, n-1 physics-only steps + 1 render step);
+  #   used only for the short character-rate diagnostic run.
+  stepping: "frame_step"
+  cuda_sync_stage_boundaries: true
+
+crowd:
+  tau_s: 0.8                     # move_to look-ahead (Step 0 P2 decision)
+  speeds_mps: [0.5, 1.5]         # linearly spread over the N characters (N = 1 -> first value of the mix below)
+  single_speed_mps: 1.0          # speed used when N = 1
+  leg_duration_s: 3.0            # lane length = speed * leg_duration_s (turns every ~3 s)
+  lane_axis: "y"                 # lanes parallel to world y (crossing the robot's view)
+  lane_x0_m: 2.0
+  lane_spacing_m: 0.55
+  lane_center_y_m: [-0.6, 0.6]   # alternating lane centres
+  turn_margin_s: 0.1             # flip direction when within speed * turn_margin_s of the lane end
+  settle_frames: 15              # frames after teleport before the first command (not timed, not jump-checked)
+  seed: 7
+
+run:
+  warmup_frames: 30
+  timed_frames: 150
+  sem_off_compare_at_n: 20       # extra phase with semantic_segmentation detached (30 warm-up + timed_frames)
+  joint_read_variants: ["all", "smplx22"]
+  pelvis_joint_suffix: "RL_BoneRoot/Hip/Pelvis"
+  jump_threshold_m: 0.10
+  yaw_jump_threshold_deg: 30.0
+  sync_check_every: 5            # mask / pose sync diagnostic (outside the timed stages)
+  keep_rgb_for_jump_clip: true   # keep Go2-camera frames of the timed window in RAM (not timed) for a jump clip
+  jump_clip_half_frames: 30
+  nvml_sample_hz: 4.0
+  visual_frames: 300             # visual run (~10 s)
+  p8diag_frames: 120             # p8_style diagnostic run (N = 1)
