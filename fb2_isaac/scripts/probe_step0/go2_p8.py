@@ -2,7 +2,9 @@
 """Step 0 Part B (P8): Physics Unitree Go2 probe in Isaac Sim 6.2.
 
 Self-contained probe (does not import Part A's common.py) that tests ONLY the
-Go2 flat-terrain locomotion policy shipped with Isaac Sim 6.2 on a bare stage:
+Go2 flat-terrain locomotion policy shipped with Isaac Sim 6.2
+(``isaacsim.robot.policy.examples.RobotPolicyRunner`` + ``get_go2_spec``) on a
+bare stage:
   - Flat UsdGeom.Mesh floor (z = 0, collider + ground friction)
   - Straight UsdGeom.Mesh wall (collider, x = 6.5 m >= 4 m from start)
   - DomeLight + DistantLight
@@ -21,7 +23,6 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -33,7 +34,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import yaml
 
-# Import sibling pure-Python math / metric helpers without modifying sys.path globally.
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -48,6 +48,7 @@ from go2_metrics import (  # noqa: E402
     compute_steady_metrics,
     compute_sudden_stop_metrics,
     d435i_usd_camera_params,
+    quat_wxyz_to_rotmat,
     world_vec_to_body,
 )
 
@@ -72,7 +73,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 class _VideoWriter:
-    """Best-effort MP4 writer: imageio -> cv2 -> ffmpeg pipe -> PNG fallback."""
+    """Best-effort MP4 writer: imageio -> cv2 -> ffmpeg pipe."""
 
     def __init__(self, path: str, width: int, height: int, fps: int = 30) -> None:
         self.path = path
@@ -232,7 +233,6 @@ def _create_mesh_wall(stage: Any, wall_cfg: Dict[str, Any]) -> str:
     yc = float(wall_cfg.get("y_center_m", 0.0))
     h = float(wall_cfg["height_m"])
 
-    # Wall front face sits at x = x0, extending to x0 + thick
     x1 = x0 + thick
     y0, y1 = yc - half_y, yc + half_y
     z0, z1 = 0.0, h
@@ -380,9 +380,6 @@ def _set_mounted_camera_local_xform(
     from pxr import Gf, UsdGeom
 
     R = camera_mount_rotmat_usd(pitch_up_deg=pitch_up_deg, roll_deg=roll_deg)
-    # Gf.Matrix4d uses row-vector convention: local_row @ M = parent_row.
-    # For column-vector transform p_parent = R @ p_local + t, the row-vector matrix is:
-    # [[R^T, 0], [t^T, 1]]
     m = Gf.Matrix4d(
         float(R[0, 0]), float(R[1, 0]), float(R[2, 0]), 0.0,
         float(R[0, 1]), float(R[1, 1]), float(R[2, 1]), 0.0,
@@ -433,32 +430,6 @@ def _update_external_camera(
     xf.AddTransformOp().Set(view.GetInverse())
 
 
-def _read_camera_world_pose(stage: Any, cam_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (cam_world_pos[3], R_w_usd[3,3]) from USD world transform."""
-    from pxr import Usd, UsdGeom
-
-    prim = stage.GetPrimAtPath(cam_path)
-    cache = UsdGeom.XformCache(Usd.TimeCode.Default())
-    mat = cache.GetLocalToWorldTransform(prim)
-    t = mat.ExtractTranslation()
-    # Row-vector matrix M has basis vectors in its first 3 rows; column-vector R = M[:3,:3]^T
-    R = np.array(
-        [
-            [float(mat[0][0]), float(mat[1][0]), float(mat[2][0])],
-            [float(mat[0][1]), float(mat[1][1]), float(mat[2][1])],
-            [float(mat[0][2]), float(mat[1][2]), float(mat[2][2])],
-        ],
-        dtype=np.float64,
-    )
-    # Orthonormalize against any tiny scale/floating drift
-    u, _, vt = np.linalg.svd(R)
-    R = u @ vt
-    if np.linalg.det(R) < 0:
-        u[:, -1] *= -1.0
-        R = u @ vt
-    return np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64), R
-
-
 class _ContactAccumulator:
     """Collects PhysX contact reports every physics step and filters floor vs wall."""
 
@@ -505,7 +476,6 @@ class _ContactAccumulator:
                 if hasattr(header, "collider1")
                 else a1
             )
-            # Check both collider and actor paths so nested meshes match
             kind = classify_contact_pair(
                 c0, c1, self.robot_prefix, self.floor_prefix, self.wall_prefix
             )
@@ -541,7 +511,7 @@ class _ContactAccumulator:
 def _inspect_shipped_go2(root: str, robot_cfg: Dict[str, Any]) -> Dict[str, Any]:
     import omni.client
     import omni.kit.app
-    import isaacsim.robot.policy.examples.robots as policy_robots
+    import isaacsim.robot.policy.examples as pe
 
     info: Dict[str, Any] = {"assets_root": root, "asset_checks": {}}
     for key, rel in [
@@ -569,16 +539,32 @@ def _inspect_shipped_go2(root: str, robot_cfg: Dict[str, Any]) -> Dict[str, Any]
             }
             break
 
-    cls = policy_robots.Go2FlatTerrainPolicy
-    src_lines = inspect.getsource(cls).splitlines()
-    info["policy_class"] = f"{cls.__module__}.{cls.__qualname__}"
-    info["policy_source_file"] = inspect.getsourcefile(cls)
-    info["policy_init_signature"] = str(inspect.signature(cls.__init__))
-    info["policy_asset_lines"] = [
-        ln.strip()
-        for ln in src_lines
-        if any(tok in ln.lower() for tok in ("usd", "policy", "env", "go2", "asset"))
-    ][:40]
+    spec = pe.get_go2_spec()
+    physx_art = spec.engines.get("physx")
+    env_cfg = pe.PolicyEnvConfig.from_file(physx_art.env_config_path) if physx_art else None
+    info["policy_runner_class"] = (
+        f"{pe.RobotPolicyRunner.__module__}.{pe.RobotPolicyRunner.__qualname__}"
+    )
+    info["policy_spec_factory"] = f"{pe.get_go2_spec.__module__}.{pe.get_go2_spec.__qualname__}"
+    info["legacy_go2_class"] = (
+        f"{pe.Go2FlatTerrainPolicy.__module__}.{pe.Go2FlatTerrainPolicy.__qualname__}"
+    )
+    info["spec_name"] = spec.name
+    info["spec_expected_usd_path"] = spec.usd_path
+    info["spec_engines"] = {
+        k: {
+            "model_path": getattr(v, "model_path", None),
+            "env_config_path": getattr(v, "env_config_path", None),
+            "descriptor_path": getattr(v, "descriptor_path", None),
+            "model_sha256": getattr(v, "model_sha256", None),
+        }
+        for k, v in spec.engines.items()
+    }
+    if env_cfg is not None:
+        info["env_config_physics_dt"] = getattr(env_cfg.timing, "physics_dt", None)
+        info["env_config_decimation"] = getattr(env_cfg.timing, "decimation", None)
+        info["env_config_spawn_usd"] = getattr(env_cfg.spawn, "usd_path", None)
+    info["runner_init_signature"] = str(inspect.signature(pe.RobotPolicyRunner.__init__))
     return info
 
 
@@ -621,13 +607,17 @@ def main() -> int:
         "videos": {},
     }
 
+    runner = None
+    phys_cb_id = None
+    contact_sub = None
+
     try:
         import omni.kit.app
         import omni.physx
         import omni.replicator.core as rep
         import omni.usd
-        import torch
         from isaacsim.core.api import World
+        from isaacsim.core.simulation_manager import IsaacEvents, SimulationManager
         from isaacsim.core.version import get_version
         from isaacsim.storage.native import get_assets_root_path
 
@@ -635,7 +625,7 @@ def main() -> int:
         if not ext_mgr.is_extension_enabled("isaacsim.robot.policy.examples"):
             ext_mgr.set_extension_enabled_immediate("isaacsim.robot.policy.examples", True)
 
-        from isaacsim.robot.policy.examples.robots import Go2FlatTerrainPolicy
+        from isaacsim.robot.policy.examples import RobotPolicyRunner, get_go2_spec
 
         result["isaac_version"] = list(get_version())
         assets_root = get_assets_root_path()
@@ -644,11 +634,16 @@ def main() -> int:
 
         result["inspection"] = _inspect_shipped_go2(assets_root, cfg["robot"])
         print(
-            f"[go2_p8] Isaac Sim {result['isaac_version']} | policy={result['inspection']['policy_class']}",
+            f"[go2_p8] Isaac Sim {result['isaac_version']} | "
+            f"runner={result['inspection']['policy_runner_class']} | "
+            f"expected_usd={result['inspection']['spec_expected_usd_path']}",
             flush=True,
         )
 
-        # Build bare stage inside World
+        # Configure GPU physics backend BEFORE World and RobotPolicyRunner.spawn()
+        SimulationManager.set_backend("torch")
+        SimulationManager.set_physics_sim_device("cuda")
+
         primary_hz = int(cfg["timing"]["primary"]["physics_hz"])
         primary_dt = 1.0 / float(primary_hz)
         world = World(
@@ -668,29 +663,25 @@ def main() -> int:
         spawn_pos = [float(x) for x in robot_cfg["spawn_pos"]]
         spawn_quat = [float(x) for x in robot_cfg["spawn_quat_wxyz"]]
 
-        # Instantiate ONLY Isaac Sim 6.2's shipped policy (no policy_path / env_config_path override)
-        go2_policy = Go2FlatTerrainPolicy(
+        # Shipped Isaac Sim 6.2 Go2 policy spec + RobotPolicyRunner (no external checkpoint)
+        spec = get_go2_spec(usd_path=go2_usd_url)
+        runner = RobotPolicyRunner(
+            spec,
             prim_path=robot_cfg["prim_path"],
-            name="go2",
-            usd_path=go2_usd_url,
-            position=np.array(spawn_pos, dtype=np.float64),
-            orientation=np.array(spawn_quat, dtype=np.float64),
+            position=spawn_pos,
+            orientation=spawn_quat,
         )
+        runner.spawn()
+
         if robot_cfg.get("deinstance", True):
             n_deinst = _deinstance_prim(stage, robot_cfg["prim_path"])
             result["inspection"]["deinstanced_prims"] = n_deinst
 
         contact_prims = _enable_robot_contact_reports(stage, robot_cfg["prim_path"])
         result["inspection"]["contact_report_robot_prims"] = contact_prims
-        result["inspection"]["policy_decimation"] = getattr(go2_policy, "_decimation", None)
-        result["inspection"]["policy_action_scale"] = getattr(go2_policy, "_action_scale", None)
-        env_params = getattr(go2_policy, "policy_env_params", None)
-        if isinstance(env_params, dict):
-            result["inspection"]["policy_env_sim_dt"] = env_params.get("sim", {}).get("dt")
-            result["inspection"]["policy_env_decimation"] = env_params.get("decimation")
-            result["inspection"]["policy_env_usd_path"] = (
-                env_params.get("scene", {}).get("robot", {}).get("spawn", {}).get("usd_path")
-            )
+        result["inspection"]["runner_engine"] = runner.engine
+        result["inspection"]["runner_physics_dt"] = runner.physics_dt
+        result["inspection"]["runner_decimation"] = runner.decimation
 
         base_prim_path = _find_go2_base_prim(stage, robot_cfg["prim_path"])
         cam_cfg = cfg["camera"]
@@ -703,7 +694,6 @@ def main() -> int:
         result["camera_mount"]["mounted_cam_path"] = mounted_cam_path
         result["camera_mount"]["initial_local_z_m"] = init_local_z
 
-        # Replicator render products
         rp_mounted = rep.create.render_product(
             mounted_cam_path, (int(cam_cfg["width"]), int(cam_cfg["height"]))
         )
@@ -717,7 +707,6 @@ def main() -> int:
         ann_ext = rep.AnnotatorRegistry.get_annotator("rgb")
         ann_ext.attach(rp_ext)
 
-        # Contact report subscription
         contacts = _ContactAccumulator(
             robot_prefix=robot_cfg["prim_path"],
             floor_prefix=floor_path,
@@ -726,69 +715,86 @@ def main() -> int:
         physx_sim = omni.physx.get_physx_simulation_interface()
         contact_sub = physx_sim.subscribe_contact_report_events(contacts.on_contact_report)
 
-        # Physics callback state
         cb_state: Dict[str, Any] = {
             "ready": False,
-            "cmd": np.zeros(3, dtype=np.float32),
-            "cmd_tensor": None,
+            "failed": False,
+            "error": None,
+            "cmd": [0.0, 0.0, 0.0],
+            "target_start_pos": list(spawn_pos),
             "sim_time_s": 0.0,
-            "policy_calls": 0,
-            "use_tensor_cmd": True,
+            "physics_steps": 0,
         }
 
-        def _on_physics_step(step_size: float) -> None:
-            cb_state["sim_time_s"] += float(step_size)
+        def _on_physics_step(dt: float, _context: Any = None) -> None:
+            if cb_state["failed"] or runner is None or runner.articulation is None:
+                return
+            cb_state["sim_time_s"] += float(dt)
             contacts.current_sim_time_s = cb_state["sim_time_s"]
 
-            robot = go2_policy.robot
-            if hasattr(robot, "is_physics_tensor_entity_valid") and not robot.is_physics_tensor_entity_valid():
+            if not runner.articulation.is_physics_tensor_entity_valid():
                 cb_state["ready"] = False
 
-            if not cb_state["ready"]:
-                cb_state["ready"] = True
-                go2_policy.initialize()
-                go2_policy.post_reset()
-                return
+            try:
+                if cb_state["ready"]:
+                    runner.step(dt, cb_state["cmd"])
+                else:
+                    # First call builds runtime; subsequent resets update default root pose before reset
+                    if runner._controller is None:
+                        runner.restart_from_default_state(cb_state["cmd"])
+                    if list(cb_state["target_start_pos"]) != list(spawn_pos):
+                        runner.articulation.set_default_state(
+                            positions=[list(cb_state["target_start_pos"])],
+                            orientations=[list(spawn_quat)],
+                        )
+                        runner.restart_from_default_state(cb_state["cmd"])
+                    elif cb_state["physics_steps"] > 0:
+                        runner.articulation.set_default_state(
+                            positions=[list(spawn_pos)],
+                            orientations=[list(spawn_quat)],
+                        )
+                        runner.restart_from_default_state(cb_state["cmd"])
+                    cb_state["ready"] = True
+                cb_state["physics_steps"] += 1
+            except Exception as exc:
+                cb_state["failed"] = True
+                cb_state["error"] = traceback.format_exc()
+                print(f"[go2_p8] ERROR in physics callback: {exc}", flush=True)
 
-            cmd_np = cb_state["cmd"]
-            if cb_state["use_tensor_cmd"]:
-                try:
-                    dev = torch.device(str(getattr(robot, "_device", "cuda:0")))
-                    if cb_state["cmd_tensor"] is None or cb_state["cmd_tensor"].device != dev:
-                        cb_state["cmd_tensor"] = torch.zeros(3, dtype=torch.float32, device=dev)
-                    cb_state["cmd_tensor"][0] = float(cmd_np[0])
-                    cb_state["cmd_tensor"][1] = float(cmd_np[1])
-                    cb_state["cmd_tensor"][2] = float(cmd_np[2])
-                    go2_policy.forward(step_size, cb_state["cmd_tensor"])
-                    cb_state["policy_calls"] += 1
-                    return
-                except TypeError:
-                    cb_state["use_tensor_cmd"] = False
-            go2_policy.forward(step_size, cmd_np)
-            cb_state["policy_calls"] += 1
-
-        world.add_physics_callback("go2_p8_policy", _on_physics_step)
+        phys_cb_id = SimulationManager.register_callback(
+            _on_physics_step, IsaacEvents.POST_PHYSICS_STEP
+        )
 
         def _read_robot_state() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            robot = go2_policy.robot
-            if hasattr(robot, "get_world_poses"):
-                pos, quat = robot.get_world_poses()
-                lin_v, ang_v = robot.get_velocities()
-                return (
-                    _to_numpy(pos)[0].astype(np.float64),
-                    _to_numpy(quat)[0].astype(np.float64),
-                    _to_numpy(lin_v)[0].astype(np.float64),
-                    _to_numpy(ang_v)[0].astype(np.float64),
-                )
-            pos, quat = robot.get_world_pose()
-            lin_v = robot.get_linear_velocity()
-            ang_v = robot.get_angular_velocity()
+            art = runner.articulation
+            pos, quat = art.get_world_poses()
+            lin_v, ang_v = art.get_velocities()
             return (
-                _to_numpy(pos).astype(np.float64),
-                _to_numpy(quat).astype(np.float64),
-                _to_numpy(lin_v).astype(np.float64),
-                _to_numpy(ang_v).astype(np.float64),
+                _to_numpy(pos)[0].astype(np.float64),
+                _to_numpy(quat)[0].astype(np.float64),
+                _to_numpy(lin_v)[0].astype(np.float64),
+                _to_numpy(ang_v)[0].astype(np.float64),
             )
+
+        R_b_usd = camera_mount_rotmat_usd(
+            pitch_up_deg=float(cam_cfg["pitch_up_deg"]),
+            roll_deg=float(cam_cfg.get("roll_deg", 0.0)),
+        )
+        mount_local_xyz = np.array(
+            [
+                float(cam_cfg["mount_x_m"]),
+                float(cam_cfg.get("mount_y_m", 0.0)),
+                init_local_z,
+            ],
+            dtype=np.float64,
+        )
+
+        def _compute_cam_world_pose(
+            base_pos: np.ndarray, base_quat_wxyz: np.ndarray
+        ) -> Tuple[np.ndarray, np.ndarray]:
+            R_w_b = quat_wxyz_to_rotmat(base_quat_wxyz)
+            cam_pos = base_pos + R_w_b @ mount_local_xyz
+            R_w_usd = R_w_b @ R_b_usd
+            return cam_pos, R_w_usd
 
         def _reset_and_settle(
             physics_hz: int,
@@ -796,51 +802,39 @@ def main() -> int:
             settle_s: float,
         ) -> float:
             dt = 1.0 / float(physics_hz)
+            world.stop()
             world.set_simulation_dt(physics_dt=dt, rendering_dt=dt)
             cb_state["ready"] = False
-            cb_state["cmd"] = np.zeros(3, dtype=np.float32)
+            cb_state["cmd"] = [0.0, 0.0, 0.0]
+            cb_state["target_start_pos"] = [float(v) for v in start_pos]
             cb_state["sim_time_s"] = 0.0
-            cb_state["policy_calls"] = 0
             contacts.reset_trial()
 
             world.reset()
-            # Reposition robot root if requested start_pos differs from default spawn
-            robot = go2_policy.robot
-            try:
-                if hasattr(robot, "set_world_poses"):
-                    import warp as wp
-
-                    dev = str(getattr(robot, "_device", "cuda:0"))
-                    p_t = torch.tensor([list(start_pos)], dtype=torch.float32, device=dev)
-                    q_t = torch.tensor([list(spawn_quat)], dtype=torch.float32, device=dev)
-                    robot.set_world_poses(
-                        positions=wp.from_torch(p_t), orientations=wp.from_torch(q_t)
-                    )
-                elif hasattr(robot, "set_world_pose"):
-                    robot.set_world_pose(
-                        position=np.array(start_pos, dtype=np.float64),
-                        orientation=np.array(spawn_quat, dtype=np.float64),
-                    )
-            except Exception as exc:
-                print(f"[go2_p8] WARNING: set_world_pose failed ({exc}); using spawn_pos", flush=True)
-
             n_settle = int(round(settle_s * physics_hz))
             z_samples: List[float] = []
             for i in range(n_settle):
                 world.step(render=(i == n_settle - 1))
+                if cb_state["failed"]:
+                    raise RuntimeError(f"Policy callback failed during settle:\n{cb_state['error']}")
                 if i >= n_settle // 2:
                     pos, _, _, _ = _read_robot_state()
                     z_samples.append(float(pos[2]))
-            standing_z = float(np.mean(z_samples)) if z_samples else float(cam_cfg["default_standing_base_z_m"])
+            standing_z = (
+                float(np.mean(z_samples))
+                if z_samples
+                else float(cam_cfg["default_standing_base_z_m"])
+            )
             return standing_z
 
-        # Initial settle to calibrate exact mounted camera Z so standing camera height == 0.43 m
+        # Calibrate mounted camera local Z so standing camera height == 0.43 m
         standing_z_cal = _reset_and_settle(
             physics_hz=primary_hz,
             start_pos=spawn_pos,
             settle_s=float(cfg["commands"]["settle_s"]),
         )
         cal_local_z = float(cam_cfg["target_standing_height_m"]) - standing_z_cal
+        mount_local_xyz[2] = cal_local_z
         _set_mounted_camera_local_xform(
             stage,
             mounted_cam_path,
@@ -851,7 +845,8 @@ def main() -> int:
             roll_deg=float(cam_cfg.get("roll_deg", 0.0)),
         )
         world.step(render=True)
-        cam_pos_cal, R_cam_cal = _read_camera_world_pose(stage, mounted_cam_path)
+        pos_cal, quat_cal, _, _ = _read_robot_state()
+        cam_pos_cal, R_cam_cal = _compute_cam_world_pose(pos_cal, quat_cal)
         cam_pitch_cal, cam_roll_cal = camera_world_pitch_roll_deg(R_cam_cal)
         result["camera_mount"].update(
             {
@@ -884,8 +879,8 @@ def main() -> int:
                 start_pos=start_pos,
                 settle_s=float(cfg["commands"]["settle_s"]),
             )
+            start_pos_actual, _, _, _ = _read_robot_state()
             cb_state["sim_time_s"] = 0.0
-            cb_state["policy_calls"] = 0
             contacts.reset_trial()
 
             schedule = build_render_schedule(physics_hz, cadence, duration_s)
@@ -919,9 +914,9 @@ def main() -> int:
                 for s_idx in range(substeps):
                     t_cur = step_counter * dt
                     if switch_to_zero_at_s is not None and t_cur >= switch_to_zero_at_s:
-                        cb_state["cmd"] = np.zeros(3, dtype=np.float32)
+                        cb_state["cmd"] = [0.0, 0.0, 0.0]
                     else:
-                        cb_state["cmd"] = np.array(cmd, dtype=np.float32)
+                        cb_state["cmd"] = [float(cmd[0]), float(cmd[1]), float(cmd[2])]
 
                     is_render = s_idx == (substeps - 1)
                     if is_render:
@@ -934,14 +929,17 @@ def main() -> int:
                             float(ext_cfg["lookat_z_offset_m"]),
                         )
                     world.step(render=is_render)
+                    if cb_state["failed"]:
+                        raise RuntimeError(
+                            f"Policy callback failed in {trial_name}:\n{cb_state['error']}"
+                        )
                     step_counter += 1
 
-                    # Record telemetry at every physics step for crisp stop-time / steady-state accuracy
                     pos, quat, lin_v, ang_v = _read_robot_state()
                     vel_b = world_vec_to_body(lin_v, quat)
                     ang_b = world_vec_to_body(ang_v, quat)
                     rpy = body_rpy_deg(quat)
-                    cam_pos, R_cam = _read_camera_world_pose(stage, mounted_cam_path)
+                    cam_pos, R_cam = _compute_cam_world_pose(pos, quat)
                     cam_pitch, cam_roll = camera_world_pitch_roll_deg(R_cam)
 
                     t_now = round(step_counter * dt, 9)
@@ -989,8 +987,10 @@ def main() -> int:
 
             return {
                 "physics_hz": physics_hz,
+                "policy_decimation": runner.decimation,
+                "effective_policy_hz": float(physics_hz) / float(runner.decimation),
                 "cadence": list(cadence),
-                "policy_calls": cb_state["policy_calls"],
+                "start_pos_actual": start_pos_actual.tolist(),
                 "n_rendered_frames": len(render_times_s),
                 "render_times_s": render_times_s,
                 "samples": samples,
@@ -1056,8 +1056,10 @@ def main() -> int:
                 )
 
             metrics["physics_hz"] = raw["physics_hz"]
+            metrics["policy_decimation"] = raw["policy_decimation"]
+            metrics["effective_policy_hz"] = raw["effective_policy_hz"]
             metrics["cadence"] = raw["cadence"]
-            metrics["policy_calls"] = raw["policy_calls"]
+            metrics["start_pos_actual"] = raw["start_pos_actual"]
             metrics["n_rendered_frames"] = raw["n_rendered_frames"]
             metrics["render_times_s"] = raw["render_times_s"]
             metrics["contacts"] = raw["contacts"]
@@ -1070,7 +1072,6 @@ def main() -> int:
                 flush=True,
             )
 
-            # Check walk gate on the first forward command
             if trial.get("gate_walk", False):
                 vx_mean = metrics["vx_body_mps"]["mean"] or 0.0
                 net_dx = metrics["net_dx_steady_m"]
@@ -1079,7 +1080,9 @@ def main() -> int:
                 if metrics["fell"]:
                     reasons.append(f"fell({metrics['fall_reason']})")
                 if vx_cmd > 0 and vx_mean < float(walk_gate["min_forward_speed_ratio"]) * vx_cmd:
-                    reasons.append(f"vx_mean={vx_mean:.3f} < {walk_gate['min_forward_speed_ratio']}*{vx_cmd}")
+                    reasons.append(
+                        f"vx_mean={vx_mean:.3f} < {walk_gate['min_forward_speed_ratio']}*{vx_cmd}"
+                    )
                 if vx_cmd > 0 and net_dx < float(walk_gate["min_forward_displacement_m"]):
                     reasons.append(f"net_dx={net_dx:.3f} < {walk_gate['min_forward_displacement_m']}")
                 if reasons:
@@ -1147,8 +1150,10 @@ def main() -> int:
                         max_tilt_deg=float(walk_gate["max_tilt_deg"]),
                     )
                 metrics["physics_hz"] = raw["physics_hz"]
+                metrics["policy_decimation"] = raw["policy_decimation"]
+                metrics["effective_policy_hz"] = raw["effective_policy_hz"]
                 metrics["cadence"] = raw["cadence"]
-                metrics["policy_calls"] = raw["policy_calls"]
+                metrics["start_pos_actual"] = raw["start_pos_actual"]
                 metrics["n_rendered_frames"] = raw["n_rendered_frames"]
                 metrics["render_times_s"] = raw["render_times_s"]
                 metrics["contacts"] = raw["contacts"]
@@ -1185,7 +1190,8 @@ def main() -> int:
             )
             wc_samples = raw_wc["samples"]
             result["wall_contact"] = {
-                "start_pos": wc["start_pos"],
+                "start_pos_requested": wc["start_pos"],
+                "start_pos_actual": raw_wc["start_pos_actual"],
                 "wall_x_m": float(cfg["stage"]["wall"]["x_m"]),
                 "cmd": wc["cmd"],
                 "final_base_pos": wc_samples[-1]["base_pos"] if wc_samples else None,
@@ -1207,7 +1213,6 @@ def main() -> int:
                 flush=True,
             )
 
-        contact_sub = None  # release subscription before close
         result["finished_unix_s"] = time.time()
         out_json = os.path.join(args.out, "go2_p8.json")
         with open(out_json, "w", encoding="utf-8") as fh:
@@ -1226,6 +1231,19 @@ def main() -> int:
         traceback.print_exc()
         return 1
     finally:
+        try:
+            if phys_cb_id is not None:
+                from isaacsim.core.simulation_manager import SimulationManager
+
+                SimulationManager.deregister_callback(phys_cb_id)
+        except Exception:
+            pass
+        contact_sub = None
+        if runner is not None:
+            try:
+                runner.close()
+            except Exception:
+                pass
         app.close()
 
 

@@ -55,7 +55,8 @@ def main() -> int:
         "assets_root": None,
         "asset_checks": {},
         "policy_extension": {},
-        "policy_class": {},
+        "policy_api": {},
+        "go2_spec": {},
         "physx_contact_api": {},
     }
 
@@ -100,49 +101,53 @@ def main() -> int:
                         }
                     )
             info["policy_extension"]["matching_extensions"] = policy_exts
-            # Ensure isaacsim.robot.policy.examples is enabled before import
             if not ext_mgr.is_extension_enabled("isaacsim.robot.policy.examples"):
                 ext_mgr.set_extension_enabled_immediate("isaacsim.robot.policy.examples", True)
                 info["policy_extension"]["enabled_on_demand"] = True
         except Exception as exc:
             info["policy_extension"]["error"] = repr(exc)
 
-        # Inspect shipped Go2 policy class
+        # Inspect shipped Go2 policy API (6.2 RobotPolicyRunner + get_go2_spec + legacy shim)
         try:
-            import isaacsim.robot.policy.examples.robots as policy_robots
+            import isaacsim.robot.policy.examples as pe
 
-            exported = [
-                name
-                for name in dir(policy_robots)
-                if "go2" in name.lower() or "policy" in name.lower()
-            ]
-            info["policy_class"]["module"] = policy_robots.__name__
-            info["policy_class"]["exported_names"] = exported
+            info["policy_api"] = {
+                "module": pe.__name__,
+                "runner_class": f"{pe.RobotPolicyRunner.__module__}.{pe.RobotPolicyRunner.__qualname__}",
+                "runner_init_signature": str(inspect.signature(pe.RobotPolicyRunner.__init__)),
+                "spec_factory": f"{pe.get_go2_spec.__module__}.{pe.get_go2_spec.__qualname__}",
+                "legacy_go2_class": f"{pe.Go2FlatTerrainPolicy.__module__}.{pe.Go2FlatTerrainPolicy.__qualname__}",
+                "legacy_go2_removed_shim": "_legacy" in pe.Go2FlatTerrainPolicy.__module__,
+            }
 
-            cls = getattr(policy_robots, "Go2FlatTerrainPolicy", None)
-            if cls is not None:
-                src_file = inspect.getsourcefile(cls)
-                sig = str(inspect.signature(cls.__init__))
-                src_lines = inspect.getsource(cls).splitlines()
-                # Extract lines mentioning usd_path, policy_path, env_config, asset, Go2
-                interesting = [
-                    ln
-                    for ln in src_lines
-                    if any(
-                        tok in ln.lower()
-                        for tok in ("usd", "policy", "env", "asset", "go2", "decimation", "newton", "physx")
-                    )
-                ]
-                info["policy_class"].update(
-                    {
-                        "class_name": f"{cls.__module__}.{cls.__qualname__}",
-                        "source_file": src_file,
-                        "init_signature": sig,
-                        "relevant_source_lines": interesting[:80],
-                    }
-                )
+            spec = pe.get_go2_spec()
+            engines_info: Dict[str, Any] = {}
+            for eng_name, art in spec.engines.items():
+                engines_info[eng_name] = {
+                    "model_path": getattr(art, "model_path", None),
+                    "env_config_path": getattr(art, "env_config_path", None),
+                    "descriptor_path": getattr(art, "descriptor_path", None),
+                    "model_sha256": getattr(art, "model_sha256", None),
+                }
+            info["go2_spec"] = {
+                "name": spec.name,
+                "usd_path": spec.usd_path,
+                "default_spawn_position": spec.default_spawn_position,
+                "default_spawn_orientation": spec.default_spawn_orientation,
+                "engines": engines_info,
+            }
+
+            # Read physx env config timing and actuator summary
+            physx_art = spec.engines.get("physx")
+            if physx_art is not None:
+                env_cfg = pe.PolicyEnvConfig.from_file(physx_art.env_config_path)
+                info["go2_spec"]["physx_env_timing"] = {
+                    "physics_dt": getattr(env_cfg.timing, "physics_dt", None),
+                    "decimation": getattr(env_cfg.timing, "decimation", None),
+                }
+                info["go2_spec"]["physx_env_spawn_usd"] = getattr(env_cfg.spawn, "usd_path", None)
         except Exception:
-            info["policy_class"]["error"] = traceback.format_exc()
+            info["policy_api"]["error"] = traceback.format_exc()
 
         # Check PhysX contact report interface availability
         try:
@@ -170,11 +175,15 @@ def main() -> int:
         for k, v in info["asset_checks"].items():
             print(f"[go2_inspect] asset[{k}]: resolved={v['resolved']} ({v['result']})", flush=True)
         print(
-            f"[go2_inspect] policy_class={info['policy_class'].get('class_name')} "
-            f"sig={info['policy_class'].get('init_signature')}",
+            f"[go2_inspect] runner={info['policy_api'].get('runner_class')} "
+            f"spec_factory={info['policy_api'].get('spec_factory')}",
             flush=True,
         )
-        print(f"[go2_inspect] physx_contact_api={info['physx_contact_api']}", flush=True)
+        print(
+            f"[go2_inspect] go2_spec.usd_path={info['go2_spec'].get('usd_path')} "
+            f"timing={info['go2_spec'].get('physx_env_timing')}",
+            flush=True,
+        )
         print("[go2_inspect] DONE", flush=True)
         return 0
     finally:
