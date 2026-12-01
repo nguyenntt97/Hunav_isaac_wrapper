@@ -71,6 +71,11 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip writing videos (telemetry still collected at render cadence).",
     )
+    p.add_argument(
+        "--only-wall",
+        action="store_true",
+        help="Run only the wall-contact trial and merge into existing go2_p8.json.",
+    )
     return p.parse_args()
 
 
@@ -1002,9 +1007,28 @@ def main() -> int:
         walk_gate = cfg["walk_gate"]
         primary_cadence = cfg["timing"]["primary"]["render_cadence"]
 
-        # 1. Run 200 Hz trials
+        if args.only_wall:
+            existing_path = os.path.join(args.out, "go2_p8.json")
+            if os.path.isfile(existing_path):
+                with open(existing_path, "r", encoding="utf-8") as fh:
+                    prev = json.load(fh)
+                # Preserve prior 200Hz/240Hz results and previous wall attempt
+                for keep_k in (
+                    "policy_walks",
+                    "stopped_early_reason",
+                    "trials_200hz",
+                    "trials_240hz",
+                    "comparison_200_vs_240",
+                    "videos",
+                ):
+                    if keep_k in prev:
+                        result[keep_k] = prev[keep_k]
+                if prev.get("wall_contact") is not None:
+                    result["wall_contact_prior_4m_attempt"] = prev["wall_contact"]
+
+        # 1. Run 200 Hz trials (skipped when --only-wall)
         policy_walks = True
-        for trial in cfg["commands"]["trials_200hz"]:
+        for trial in ([] if args.only_wall else cfg["commands"]["trials_200hz"]):
             tname = trial["name"]
             ttype = trial["type"]
             cmd = trial["cmd"]
@@ -1106,7 +1130,7 @@ def main() -> int:
             cad_240 = comp_cfg["render_cadence"]
             trials_by_name = {t["name"]: t for t in cfg["commands"]["trials_200hz"]}
 
-            for tname in cfg["commands"]["trials_240hz"]:
+            for tname in ([] if args.only_wall else cfg["commands"]["trials_240hz"]):
                 trial = trials_by_name[tname]
                 ttype = trial["type"]
                 cmd = trial["cmd"]
@@ -1165,17 +1189,18 @@ def main() -> int:
                     flush=True,
                 )
 
-            result["comparison_200_vs_240"] = compare_200_vs_240(
-                result["trials_200hz"],
-                result["trials_240hz"],
-                threshold_pct=float(comp_cfg["equivalence_threshold_pct"]),
-            )
-            print(
-                f"[go2_p8] 200 vs 240 Hz equivalent (<5%): "
-                f"{result['comparison_200_vs_240']['equivalent']} "
-                f"(max_rel_diff={result['comparison_200_vs_240']['max_rel_diff_pct']})",
-                flush=True,
-            )
+            if not args.only_wall:
+                result["comparison_200_vs_240"] = compare_200_vs_240(
+                    result["trials_200hz"],
+                    result["trials_240hz"],
+                    threshold_pct=float(comp_cfg["equivalence_threshold_pct"]),
+                )
+                print(
+                    f"[go2_p8] 200 vs 240 Hz equivalent (<5%): "
+                    f"{result['comparison_200_vs_240']['equivalent']} "
+                    f"(max_rel_diff={result['comparison_200_vs_240']['max_rel_diff_pct']})",
+                    flush=True,
+                )
 
             # 3. Wall contact trial at 0.3 m/s (200 Hz)
             wc = cfg["commands"]["wall_contact"]

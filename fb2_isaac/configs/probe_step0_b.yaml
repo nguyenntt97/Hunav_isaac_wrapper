@@ -136,9 +136,9 @@ commands:
 
   wall_contact:
     name: "wall_contact_0p3"
-    start_pos: [2.5, 0.0, 0.45]   # 4.0 m in front of wall at x = 6.5 m
+    start_pos: [5.7, 0.0, 0.45]   # 0.8 m in front of wall at x = 6.5 m (wall >= 4 m from origin)
     cmd: [0.3, 0.0, 0.0]
-    max_duration_s: 20.0
+    max_duration_s: 15.0
     post_contact_s: 1.5
 
 video:
