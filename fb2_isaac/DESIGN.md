@@ -164,7 +164,7 @@ fb2_isaac/
   - P3 ground truth: per-frame pose + joint world positions, joint names, projection check against instance masks;
   - P4 camera: projection vs §4.3 (< 0.1 px, principal point via aperture offsets), depth annotator, instance ids,
     mount at x 0.23 m on the Go2 base (no self-occlusion), pitch / roll of the optical axis; a known 3D marker
-    back-projected from (u, v, depth) must come back within 1 cm; a short sequence in the §4.4 layout;
+    back-projected from (u, v, depth) must come back within 1 cm;
   - P5 wall time per 30 Hz frame with 1 / 10 / 20 characters + 3 annotators + the physics Go2;
   - P6 enrollment motion: static A-pose with a root turn, else a slow small circle;
   - P7 navmesh bake for the P2 stage only (Mesh only, settings in cm), bake time;
