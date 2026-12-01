@@ -365,6 +365,46 @@ class NvmlSampler:
                 "max_process_memory_mib": self.max_proc_mib, "gpu_index": self.gpu_index}
 
 
+class SmiLogger:
+    """Fallback when pynvml is missing: ONE nvidia-smi process started before the app boots
+    (`nvidia-smi --query-gpu=... -lms <ms>` writing to a file), so the large Kit process never forks
+    inside the timed loop. Reports the max memory.used per GPU over the window [t_start, t_end]."""
+
+    def __init__(self, path: Path, period_ms: int = 250) -> None:
+        self.path = Path(path)
+        self.proc = None
+        self.err: Optional[str] = None
+        try:
+            self._fh = open(self.path, "w", encoding="utf-8")
+            self.proc = subprocess.Popen(
+                ["nvidia-smi", "--query-gpu=timestamp,index,memory.used,utilization.gpu",
+                 "--format=csv,noheader,nounits", f"-lms={int(period_ms)}"],
+                stdout=self._fh, stderr=subprocess.DEVNULL)
+        except Exception as exc:  # pragma: no cover
+            self.err = str(exc)
+
+    def stop(self) -> Dict[str, Any]:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+            self._fh.close()
+        mx: Dict[str, float] = {}
+        n = 0
+        try:
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 3 and parts[1].isdigit():
+                    mx[parts[1]] = max(mx.get(parts[1], 0.0), float(parts[2]))
+                    n += 1
+        except Exception as exc:  # pragma: no cover
+            self.err = str(exc)
+        return {"source": "nvidia-smi -lms (whole process lifetime incl. boot)", "n_samples": n,
+                "max_memory_used_mib_by_gpu": mx, "error": self.err, "log": str(self.path)}
+
+
 # ---------------------------------------------------------------------------
 # Isaac Sim helpers
 # ---------------------------------------------------------------------------
@@ -488,6 +528,7 @@ def run_probe(cfg: Dict[str, Any], args: argparse.Namespace, out_dir: Path) -> D
     result: Dict[str, Any] = {"mode": mode, "n_characters": n_chars, "stepping": stepping, "tau_s": tau,
                               "physics_hz": physics_hz, "render_cadence": cadence, "crowd_stride": stride}
     result["nvidia_smi_before_boot"] = nvidia_smi_snapshot()
+    smi_logger = SmiLogger(out_dir / f"p5_{tag}_nvidia_smi.csv", int(1000.0 / float(run_cfg.get("nvml_sample_hz", 4.0))))
 
     app = common.boot_simulation_app(cfg, extensions=common.BEHAVIOR_EXTENSIONS + ("isaacsim.robot.policy.examples",))
     sampler: Optional[NvmlSampler] = None
@@ -982,7 +1023,9 @@ def run_probe(cfg: Dict[str, Any], args: argparse.Namespace, out_dir: Path) -> D
             "torch_max_memory_allocated_mib": (torch.cuda.max_memory_allocated() / 2**20) if torch.cuda.is_available() else None,
             "torch_max_memory_reserved_mib": (torch.cuda.max_memory_reserved() / 2**20) if torch.cuda.is_available() else None,
             "nvml": sampler.stop(),
+            "nvidia_smi_log": smi_logger.stop(),
         }
+        smi_logger = None
         sampler = None
         result["nvidia_smi_after_run"] = nvidia_smi_snapshot()
         on = result["nvidia_smi_after_run"]["process_on_gpus"]
@@ -992,7 +1035,8 @@ def run_probe(cfg: Dict[str, Any], args: argparse.Namespace, out_dir: Path) -> D
         log(f"GPU check: process on GPUs {on} ({result['gpu_check']['names']}); torch max alloc "
             f"{result['vram']['torch_max_memory_allocated_mib']:.1f} MiB; nvml max GPU0 used "
             f"{result['vram']['nvml']['max_gpu_memory_used_mib']:.0f} MiB, process "
-            f"{result['vram']['nvml']['max_process_memory_mib']:.0f} MiB")
+            f"{result['vram']['nvml']['max_process_memory_mib']:.0f} MiB; nvidia-smi log max "
+            f"{result['vram']['nvidia_smi_log']['max_memory_used_mib_by_gpu']} MiB")
         np.savez_compressed(out_dir / f"p5_{tag}_traj.npz", **npz)
         SimulationManager.deregister_callback(cb_id)
         result["lanes"] = [{"index": l["index"], "character": names[l["index"]], "a": l["a"].tolist(),
@@ -1007,6 +1051,8 @@ def run_probe(cfg: Dict[str, Any], args: argparse.Namespace, out_dir: Path) -> D
     finally:
         if sampler is not None:
             sampler.stop()
+        if smi_logger is not None:
+            result.setdefault("vram", {})["nvidia_smi_log"] = smi_logger.stop()
         result["log_tail"] = logs[-40:]
         common.write_probe_json(out_dir / f"p5_{tag}.json", "P5", result, log_tail=logs[-40:])
         print(f"[P5] wrote {out_dir / f'p5_{tag}.json'}", flush=True)
@@ -1031,8 +1077,8 @@ def summarize(out_dir: Path) -> Dict[str, Any]:
           "yaw max [deg] | yaw > thr | worst character (root / pelvis max) | speed ratio mid-lane mean (min-max) | "
           "timeline dt / true dt [ms] |",
           "|---|---|---|---|---|---|---|---|---|---|---|"]
-    vl = ["| N | process on GPUs | torch max alloc [MiB] | NVML max GPU0 used [MiB] | NVML max process [MiB] |",
-          "|---|---|---|---|---|"]
+    vl = ["| N | process on GPUs | torch max alloc [MiB] | NVML max GPU0 used [MiB] | NVML max process [MiB] | "
+          "nvidia-smi max used by GPU [MiB] |", "|---|---|---|---|---|---|"]
     stage_lines = ["| N | phase | stage | mean [ms] | p95 | p99 | max |", "|---|---|---|---|---|---|---|"]
     all_jumps = []
     for f in sorted(out_dir.glob("p5_*_n*.json")):
@@ -1081,7 +1127,8 @@ def summarize(out_dir: Path) -> Dict[str, Any]:
         nv = v.get("nvml", {})
         vl.append(f"| {n} ({d['mode']}) | {d.get('gpu_check', {}).get('process_on_gpus')} "
                   f"{d.get('gpu_check', {}).get('names')} | {v.get('torch_max_memory_allocated_mib', float('nan')):.1f} | "
-                  f"{nv.get('max_gpu_memory_used_mib', float('nan')):.0f} | {nv.get('max_process_memory_mib', float('nan')):.0f} |")
+                  f"{nv.get('max_gpu_memory_used_mib', float('nan')):.0f} | {nv.get('max_process_memory_mib', float('nan')):.0f} | "
+                  f"{v.get('nvidia_smi_log', {}).get('max_memory_used_mib_by_gpu')} |")
     jlist = ["| N | phase | character | frame | root jump [m] | pelvis jump [m] | yaw jump [deg] |", "|---|---|---|---|---|---|---|"]
     for j in all_jumps:
         jlist.append(f"| {j['N']} | {j['phase']} | {j['character']} | {j['frame']} | {j['root_jump_m']:.3f} | "
