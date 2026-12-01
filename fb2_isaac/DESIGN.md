@@ -1,6 +1,7 @@
 # Follow-Bench 2.0 integration in Isaac Sim (design)
 
-Status: **design only, no code yet** (2026-12-01). The first implementation step is the host probe (Step 0, §7).
+Status: **Step 0 (host probe) done** (2026-12-01; probe scripts in `scripts/probe_step0/`, status per probe in §7).
+The decisions taken from Step 0 are written into §4.4, §5.1, §5.2 and §5.3; the next step is Step 1 (§7).
 
 Scope: port the pedestrian scenes and crowd behaviour of Follow-Bench 2.0 (FB2, CARLA, MIT licence) into Isaac Sim 6.2
 for person-following experiments with a Unitree Go2 and a low RGB-D camera. Everything lives in `fb2_isaac/`. The
@@ -35,7 +36,7 @@ FB2 crowd logic (SFM + A*, 10 Hz) ──► WalkerBackend ──► animated cha
           ▲                                │
           └──── actual character poses ────┤
                                           │
-  RobotBackend (physics Go2 + RGB-D camera) ──► RGB / depth / instance masks / poses (30 Hz)
+  RobotBackend (physics Go2 + RGB-D camera) ──► RGB / depth / per-person masks / poses (30 Hz)
                                           │
               exporter ──► TUM-format RGB-D sequence + eval_gt/ (masks, skeletons, per-person poses)
                                           │
@@ -80,10 +81,19 @@ Dropped from FB2: CARLA world / server, Scout robot, weather, vehicles, G1 human
   only a comparison in Step 0 P8.
 - `rgb.txt` / `depth.txt` carry the TRUE render time of each frame; consumers that use the row index see <= 1.7 ms
   jitter.
+- Stepping (verified in Step 0 P5): per frame, n x `world.step(render=False)` (physics + policy callback), then
+  `world.render()` with the Kit loop step size set to n x physics_dt (`omni.kit.loop` `set_manual_step_size`). The
+  timeline, and with it the behavior.core characters, then advances by exactly the true frame time (35 / 35 / 30 ms).
+  Do NOT use the pattern rendering_dt = physics_dt with a final `world.step(render=True)`: the timeline then advances
+  only 5 ms per rendered frame and the characters walk at 1/6.7 of their commanded speed (P5 diagnostic: 0.165).
+- Annotator latency (P5): the data read from the annotators right after `world.render()` matches the character and
+  camera poses of the PREVIOUS frame better than the current ones (joints projected into the per-person mask:
+  1.00 vs 0.92 at N = 1). The exporter must pair each image with the poses it was rendered from (Step 4 check).
 
 ### 4.3 Camera (default, configurable)
 - 640 x 480, pinhole fx 608.4176, fy 608.2731, cx 324.5126, cy 250.7906 (RealSense D435i), no distortion.
-- Mount on the Go2 body: x +0.23 m, height 0.43 m above the floor, pitch 9.67 deg up, roll 0 (roll is a config value).
+- Mount on the Go2 body: x +0.23 m, height 0.43 m above the floor WHILE WALKING (the standing height follows from the
+  policy's base height), pitch 9.67 deg up relative to the base, roll 0 (roll is a config value).
 - Depth = `distance_to_image_plane` (metres along the optical axis).
 
 ### 4.4 Export layout (per sequence)
@@ -92,12 +102,18 @@ rgb/<row:06d>.png      depth/<row:06d>.png (uint16 mm)      rgb.txt  depth.txt  
 groundtruth.txt        camera-to-world, "t tx ty tz qx qy qz qw", OpenCV optical frame
 config.yaml            intrinsics, depth_scale 1000, cam_height_m 0.43, floor_z_m 0.0
 eval_gt/               evaluation only, never an input of the perception under test:
-  semantic_ids/id<K>/<row>.png   per-person binary masks (instance segmentation)
+  semantic_ids/id<K>/<row>.png   per-person binary masks (semantic_segmentation, class person_<K>)
   owner.json                     target person id and character asset
   persons_gt.csv                 row, t, id, x, y, z, yaw, vx, vy, visible pixels
   skeleton_gt/<row>.json         per-person joint world positions + root pose
 ```
 A frame is identified by its `rgb.txt` row. Consumers must not assume a floor height: it is written in config.yaml.
+
+Masks: every character gets its own semantic class `person_<K>` (Replicator `class` label on the character root
+prim) and the masks come from the `semantic_segmentation` annotator (`colorize=False`), split per class.
+`instance_segmentation` is NOT used: in Isaac Sim 6.2 it froze at the first frame on characters whose pose is driven
+through Fabric (omni.anim.behavior.core), while rgb / depth / semantic_segmentation updated every frame (Step 0 P3).
+Non-person classes (walls, props) may get their own semantic labels later; persons stay `person_<K>`.
 
 ### 4.5 Target pinning
 The target (followed person) uses a fixed character asset given by `--target-character`; distractors are sampled
@@ -105,32 +121,66 @@ from the pool without it (FB2 samples the target at random every episode). Look-
 
 ## 5. Backends
 
-### 5.1 WalkerBackend (method decided in Step 0)
+### 5.1 WalkerBackend (decided in Step 0: method (a))
 Interface: `spawn(id, asset, x, y, yaw)`, `drive(id, x, y, vx, vy)` once per decision tick, `pose(id)` -> actual
 `(x, y, z, yaw, vx, vy)`, `skeleton(id)` -> joint world positions, `teleport(id, ...)` (spawn / reset only),
 `destroy(id)`.
-Candidates compared in Step 0 P2:
-- (a) motion matching (`omni.anim.behavior.core`): `move_to(position + v * lookahead)`, navmesh required, poses read
-  from the agent (Fabric). The crowd logic then uses the ACTUAL pose of each character as its state.
-  `src/hunav_isaac_wrapper/behavior_agent.py` implements this pattern for 6.0 (reusable after Step 0).
-- (b) per-tick root placement + an AnimationGraph walk / idle blend. Known risk on 6.x: per-tick teleports render as
-  idle (no gait); the 4.x retarget path produced a static clip on 6.0.
+Method **(a) motion matching with `omni.anim.behavior.core`** (Step 0 P2; accepted after a visual check of the videos):
+- each character is a stock Isaac People character with `ApplyBehaviorAgentAPICommand` (motion library
+  `Isaac/People/MotionLibrary/HumanMotionLibrary.usd`, rig `Human`) on a baked navmesh; agent obstacle avoidance and
+  auto avoidance are off (the crowd logic decides where people go);
+- per decision tick (10 Hz): `set_speed(|v|)` and `move_to(position + v * 0.8 s, False)` (look-ahead 0.8 s; 0.3 s gave
+  short stiff strides, 0.5 s showed teleport-like jumps in the video); stop = `idle()`; in-place turn =
+  `idle(facing=direction)`;
+- the crowd logic always uses the ACTUAL pose read back from the agent (`get_world_translation` /
+  `get_world_rotation`), never its own commanded pose;
+- joints: `get_joint_world_transform(i, ...)` in skeleton joint order (101 joints, same rig for all adult characters);
+  22 SMPL-X body joints are mapped by name (Step 0 P3);
+- measured in Step 0: speeds 0.52 / 1.01 / 1.51 m/s for 0.5 / 1.0 / 1.5 m/s commands, XY tracking mean 0.16 m /
+  max 0.34 m, stop settles in 0.2 s, knee range 71 deg; stance-foot slip 0.205 m/s at 1.0 m/s (above the 0.15 m/s
+  target, accepted).
+- Timeline: behavior.core advances with the Kit timeline, i.e. only when the app updates (render step). When the
+  robot physics is sub-stepped without rendering, the timeline step of the render update must equal the true frame
+  time (see §4.2 and the Step 0 P5 result in §7).
+Rejected: (b) per-tick root placement + an AnimationGraph walk (stock 6.2 characters have no AnimationGraph; the
+character stayed in bind pose and slid).
 
 ### 5.2 RobotBackend
 Interface: `reset(x, y, yaw)`, `step(vx, vy, wz)` (body frame, clamped to the policy's command range), `state()`,
-`sensors()` -> rgb, depth, instance ids + id map, camera pose (OpenCV), K.
-Go2: articulated `Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd` + a flat-terrain locomotion policy. Step 0 P8 checks
-whether the policy shipped with Isaac Sim 6.2 walks. If not, candidates: the policy and explicit-actuator driver in
-`src/config/policies/go2/` + `src/hunav_isaac_wrapper/robots/` (tested on 6.0), or a new Isaac Lab training.
+`sensors()` -> rgb, depth, per-person masks + id map, camera pose (OpenCV), K.
+Isaac Sim 6.2 policy API (extension `isaacsim.robot.policy.examples` 7.x; the 6.0 class `Go2FlatTerrainPolicy` is
+removed):
+- `PolicyArtifact` (policy file + env config + IO descriptor), `PolicySpec` (artifact + robot asset + timing), and
+  `RobotPolicyRunner(spec, prim_path, position, orientation)`: `spawn()`, `restart_from_default_state(cmd)`, then
+  `step(dt, cmd)` from a POST_PHYSICS_STEP callback at every physics step (the runner applies its own decimation);
+  `get_go2_spec()` gives the shipped Go2 spec;
+- actuators: explicit DC motor model (`ArticulationActuators`: PD drive + DC-motor torque clamp, kp 25, kd 0.5,
+  effort limit 23.5 N m, velocity limit 30 rad/s), not the implicit PhysX joint drive;
+- asset: `Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd` (the asset the policies were trained with);
+- physics 200 Hz, policy 50 Hz (decimation 4), [7, 7, 6] physics steps per rendered frame (§4.2); 240 Hz is not
+  equivalent (the policy would run at 60 Hz);
+- policy: the policy shipped with 6.2 walks forward but crouches (base 0.13-0.15 m while walking), does not turn in
+  place and drags its body at 0.3 m/s, so it is not used. Candidate: an external flat-terrain checkpoint wrapped with
+  `PolicyArtifact` / `PolicySpec` (`backends/robot_go2.py`); status in §7 (Step 0 G);
+- camera mount: child prim of the base link, x +0.23 m, pitch 9.67 deg up, roll 0; the local z offset is chosen so
+  that the WALKING camera is 0.43 m above the floor (offset = 0.43 m - walking base height). With the external
+  flat-terrain checkpoint (walking base 0.3215 m at 0.5 m/s): local z = +0.1085 m, measured camera height 0.437 m
+  walking and 0.468 m standing (the base pitches up ~1.7 deg while walking, so the world pitch is ~11.4 deg).
+  Re-measure the offset whenever the policy changes.
 Floor and walls need colliders for the Go2; pedestrians have none.
 
 ### 5.3 CollisionBackend
 Split by obstacle class (one event schema, FB2's `collision_events.jsonl`):
 - robot-person / robot-target: geometric, `d < r_robot + r_person + margin` (0.35 m / 0.30 m) between the Go2's
   physics base pose and each character's actual pose (characters have no colliders);
-- robot-wall / robot-prop: PhysX contact reports on any Go2 link against static wall / prop prims (exact body shape);
-  the gridmap clearance check is logged as a secondary signal (and is the fallback for a non-physics robot);
-- robot-floor: ignored (foot contacts), except a `robot_fell` telemetry flag for body-floor contact.
+- robot-wall / robot-prop: PhysX contact forces on any Go2 link against static wall / prop prims (exact body shape),
+  read with `isaacsim.core.prims.RigidPrim("<go2>/.*", track_contact_forces=True,
+  contact_filter_prim_paths_expr=[<walls / props>, <floor>])` and `get_contact_force_matrix(dt)` (one column per
+  filter prim; a link is in contact when the force norm exceeds a small threshold). Contact report events
+  (`subscribe_contact_report_events` / `get_contact_report`) are EMPTY under GPU PhysX in 6.2 and are not used.
+  The gridmap clearance check is logged as a secondary signal (and is the fallback for a non-physics robot);
+- robot-floor: ignored (foot contacts), except a `robot_fell` telemetry flag for body-floor contact (body links:
+  base, head).
 
 ### 5.4 EpisodeTerminator
 FB2 priority order: route done (success) -> target / pedestrian / obstacle collision -> target too far
@@ -152,27 +202,37 @@ fb2_isaac/
 
 ## 7. Steps (each with its own pass / fail check before the next)
 
-- **Step 0, host probe** (bare stage: one Mesh floor, one wall, one camera, 1-20 characters; no FB2 code):
-  - P1 character pool in 6.2 (adult characters, motion-library retarget tags, Looks colour override);
-  - P2 character drive (a) vs (b) on scripted inputs driven at the 10 Hz crowd cadence (straight 0.5 / 1.0 / 1.5 m/s,
-    90 deg turn, stop-go, 180 deg in-place turn; look-ahead 0.3 / 0.5 / 0.8 s for (a)). Gates, all computed by the
-    probe: knee flexion range >= 35 deg at 1.0 m/s; stance-foot horizontal speed median <= 0.15 m/s (fail > 0.30);
-    XY tracking error mean <= 0.30 m, max <= 0.50 m, 0 wall penetrations; achieved speed monotonic and 1.0 m/s within
-    +-25 %, stop settles < 0.10 m/s within 1.0 s without orbiting. 180 deg turn: max torso yaw rate and min knee
-    distance reported (no gate; videos for a human check). Rule: only (a) passes -> (a); both -> lower foot sliding;
-    neither -> stop and review. (b) is time-boxed: if the first 1.0 m/s test shows bind pose / no gait, record and stop;
-  - P3 ground truth: per-frame pose + joint world positions, joint names, projection check against instance masks;
-  - P4 camera: projection vs §4.3 (< 0.1 px, principal point via aperture offsets), depth annotator, instance ids,
-    mount at x 0.23 m on the Go2 base (no self-occlusion), pitch / roll of the optical axis; a known 3D marker
-    back-projected from (u, v, depth) must come back within 1 cm;
-  - P5 wall time per 30 Hz frame with 1 / 10 / 20 characters + 3 annotators + the physics Go2;
-  - P6 enrollment motion: static A-pose with a root turn, else a slow small circle;
-  - P7 navmesh bake for the P2 stage only (Mesh only, settings in cm), bake time;
-  - P8 physics Go2: does the 6.2 policy walk at 200 Hz with the [7, 7, 6] cadence (straight 0.3 / 0.5 / 0.8 m/s,
-    yaw +-0.6 rad/s, strafe +-0.3 m/s, sudden stop 0.8 -> 0: velocity tracking, base height, camera bob / pitch /
-    roll, stop distance / time); 240 Hz comparison (< 5 % difference = equivalent); Go2-wall PhysX contacts
-    readable with floor contacts filtered out.
-  - P1 also checks that the asset root resolves the Go2, environment and character paths used later.
+- **Step 0, host probe** (bare stage: one Mesh floor, one wall, one camera, 1-20 characters; no FB2 code). Scripts in
+  `scripts/probe_step0/`, configs `configs/probe_step0_{a,b,c,g}.yaml`. Status 2026-12-01:
+  - P1 character pool: PASS. 21 adult characters, all with the same 101-joint rig and motion-library retarget tags;
+    Looks colour override works; Go2, environment, character and motion-library paths resolve. The `original_*`
+    folders hold their USD without the `original_` prefix and render almost untextured (white / grey).
+  - P2 character drive: (a) behavior.core chosen (look-ahead 0.8 s; G1, G3, G4 pass, G2 foot slip 0.205 > 0.15 m/s
+    accepted after a visual check); (b) stopped at the time-box (bind pose).
+  - P3 ground truth: PASS. 22 / 22 SMPL-X joints mapped, 99.0 % of projected joints inside the person mask;
+    instance_segmentation froze on Fabric-driven characters -> per-person semantic_segmentation (§4.4).
+  - P4 camera: PASS. Projection error 0.057 px, 3D marker back-projection 0.1-0.2 cm, tilt 9.67 deg exact, no Go2
+    self-occlusion.
+  - P5 speed (shipped Go2 policy, [7, 7, 6], 4 annotators): mean wall time per rendered frame 55.3 / 59.7 / 64.3 ms
+    for N = 1 / 10 / 20 characters (p95 59.4 / 63.7 / 68.8 ms), i.e. 0.52-0.60 x real time at 30 Hz; render is
+    ~2/3 of it (37-42 ms), physics + policy 17-19 ms, skeleton GT 1.8 ms (101 joints) / 0.4 ms (22 joints) at
+    N = 20, crowd commands < 0.5 ms, semantic_segmentation +5 ms at N = 20; peak GPU memory 4.1-5.4 GiB; GPU 0
+    utilisation ~10 % (CPU / sync bound). Character jump check: behavior.core advances at the commanded speed
+    (mid-lane ratio 0.99-1.01) with the stepping of §4.2; single-frame root jumps > 10 cm occur in 0.3-0.6 % of the
+    character-frames at N = 10 / 20 (max 0.28 m), almost all at the lane-end turns (whole-body snap: root and pelvis
+    together); no yaw jump > 30 deg. To keep in mind for Step 3 (turn handling) and for evaluation (jump frames
+    can be listed from the exported poses).
+  - P6 enrollment motion: PASS, option (i) static A-pose (arms ~40 deg) with a 360 deg root turn, whole body in
+    view on 100 % of the frames.
+  - P7 navmesh bake: PASS (12.1 s for the P2 stage).
+  - P8 physics Go2, shipped 6.2 policy: walks forward / strafes, but crouches (base 0.13-0.15 m), does not turn in
+    place and drags its body at 0.3 m/s -> not used. 240 Hz is not equivalent to 200 Hz (policy rate changes).
+    Go2-wall contacts readable via RigidPrim contact forces (§5.3).
+  - G (P8 re-run with the external flat-terrain checkpoint, `backends/robot_go2.py`): 4 / 5 pre-declared checks pass
+    (no falls, 0 body-floor contacts at 0.3 m/s, walking base 0.31-0.34 m, walk + turn 0.5 m/s / 0.4 rad/s tracked
+    96 % / 104 %); in-place yaw FAILS (+-0.6 rad/s with zero linear velocity: the feet stay planted, the body twists
+    26-32 deg and stops). Next decision: train an own policy with in-place yaw, or accept the checkpoint with a
+    minimum creep speed during turns.
 - Step 1: enrollment capture of one character (from P6) for the downstream avatar check.
 - Step 2: `corner` indoor build + static maps; check: zero intrusion into the ROI, flow anchors aligned < 1 cm.
 - Step 3: WalkerBackend + corner crowd (10 / 20 walkers, 60 s, deterministic seeds, no wall penetration).
@@ -191,5 +251,9 @@ fb2_isaac/
   run from an external checkout.
 
 ## 9. Open questions
-1. WalkerBackend method (Step 0 P2) and the pass / fail rule between (a) and (b).
-2. Go2 policy (Step 0 P8); the rate alignment default is fixed (§4.2).
+1. Go2 policy: the external flat-terrain checkpoint fails pure in-place yaw (Step 0 G); own training with in-place
+   yaw commands, or a creep-speed workaround.
+2. Character turns: whole-body snaps of 10-28 cm at lane-end turns with behavior.core (Step 0 P5); whether a softer
+   turn command (earlier direction change, `idle(facing)` before reversing) removes them is untested.
+3. Annotator latency: pairing of images / masks with the poses they were rendered from (Step 0 P5; Step 4 check).
+4. Wall time: ~0.5-0.6 x real time at 30 Hz with 20 characters; render dominates (Step 0 P5).
