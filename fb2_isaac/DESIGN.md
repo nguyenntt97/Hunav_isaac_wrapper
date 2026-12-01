@@ -73,8 +73,13 @@ Dropped from FB2: CARLA world / server, Scout robot, weather, vehicles, G1 human
   `R_w_cv = R_w_usd @ diag(1, -1, -1)`.
 
 ### 4.2 Timing
-- Render / export 30 Hz. Crowd decisions 10 Hz. Go2 physics at the policy's rate (trained at 200 Hz; 200 / 30 is not
-  an integer: Step 0 P8 tests 240 Hz physics vs 25 Hz rendering).
+- Render / export 30 Hz. Crowd decisions 10 Hz (every 3rd frame).
+- Go2 physics at the policy's own rate, 200 Hz (policy 50 Hz). Default cadence: physics steps per rendered frame in
+  the repeating pattern [7, 7, 6], i.e. frames at 0.035 / 0.070 / 0.100 s: exactly 20 physics steps, 5 policy steps
+  and 3 frames per 0.1 s crowd tick (30.000 Hz on average, 33.3 +- 3.3 ms). 240 Hz physics (8 steps per frame) is
+  only a comparison in Step 0 P8.
+- `rgb.txt` / `depth.txt` carry the TRUE render time of each frame; consumers that use the row index see <= 1.7 ms
+  jitter.
 
 ### 4.3 Camera (default, configurable)
 - 640 x 480, pinhole fx 608.4176, fy 608.2731, cx 324.5126, cy 250.7906 (RealSense D435i), no distortion.
@@ -120,8 +125,12 @@ whether the policy shipped with Isaac Sim 6.2 walks. If not, candidates: the pol
 Floor and walls need colliders for the Go2; pedestrians have none.
 
 ### 5.3 CollisionBackend
-Geometric: robot-person `d < r_robot + r_person + margin` (0.35 m / 0.30 m), robot-obstacle from the gridmap distance
-transform. Events in FB2's `collision_events.jsonl` schema.
+Split by obstacle class (one event schema, FB2's `collision_events.jsonl`):
+- robot-person / robot-target: geometric, `d < r_robot + r_person + margin` (0.35 m / 0.30 m) between the Go2's
+  physics base pose and each character's actual pose (characters have no colliders);
+- robot-wall / robot-prop: PhysX contact reports on any Go2 link against static wall / prop prims (exact body shape);
+  the gridmap clearance check is logged as a secondary signal (and is the fallback for a non-physics robot);
+- robot-floor: ignored (foot contacts), except a `robot_fell` telemetry flag for body-floor contact.
 
 ### 5.4 EpisodeTerminator
 FB2 priority order: route done (success) -> target / pedestrian / obstacle collision -> target too far
@@ -145,15 +154,25 @@ fb2_isaac/
 
 - **Step 0, host probe** (bare stage: one Mesh floor, one wall, one camera, 1-20 characters; no FB2 code):
   - P1 character pool in 6.2 (adult characters, motion-library retarget tags, Looks colour override);
-  - P2 character drive (a) vs (b) on scripted inputs (straight 0.5 / 1.0 / 1.5 m/s, 90 deg turn, stop-go, 180 deg
-    in-place turn): tracking error, gait present, foot sliding, in-place turn; one video per input;
+  - P2 character drive (a) vs (b) on scripted inputs driven at the 10 Hz crowd cadence (straight 0.5 / 1.0 / 1.5 m/s,
+    90 deg turn, stop-go, 180 deg in-place turn; look-ahead 0.3 / 0.5 / 0.8 s for (a)). Gates, all computed by the
+    probe: knee flexion range >= 35 deg at 1.0 m/s; stance-foot horizontal speed median <= 0.15 m/s (fail > 0.30);
+    XY tracking error mean <= 0.30 m, max <= 0.50 m, 0 wall penetrations; achieved speed monotonic and 1.0 m/s within
+    +-25 %, stop settles < 0.10 m/s within 1.0 s without orbiting. 180 deg turn: max torso yaw rate and min knee
+    distance reported (no gate; videos for a human check). Rule: only (a) passes -> (a); both -> lower foot sliding;
+    neither -> stop and review. (b) is time-boxed: if the first 1.0 m/s test shows bind pose / no gait, record and stop;
   - P3 ground truth: per-frame pose + joint world positions, joint names, projection check against instance masks;
-  - P4 camera: projection vs §4.3 (< 0.1 px), depth annotator, instance ids, mount pitch / roll;
-  - P5 wall time per 30 Hz frame with 1 / 5 / 10 / 20 characters + 3 annotators (+ the physics Go2);
+  - P4 camera: projection vs §4.3 (< 0.1 px, principal point via aperture offsets), depth annotator, instance ids,
+    mount at x 0.23 m on the Go2 base (no self-occlusion), pitch / roll of the optical axis; a known 3D marker
+    back-projected from (u, v, depth) must come back within 1 cm; a short sequence in the §4.4 layout;
+  - P5 wall time per 30 Hz frame with 1 / 10 / 20 characters + 3 annotators + the physics Go2;
   - P6 enrollment motion: static A-pose with a root turn, else a slow small circle;
-  - P7 navmesh bake (Mesh only, settings in cm), bake time;
-  - P8 physics Go2: does the 6.2 policy walk (0.3 / 0.5 / 0.8 m/s: tracking, base height, camera bob / pitch /
-    roll); rate alignment (240 Hz physics vs 25 Hz render).
+  - P7 navmesh bake for the P2 stage only (Mesh only, settings in cm), bake time;
+  - P8 physics Go2: does the 6.2 policy walk at 200 Hz with the [7, 7, 6] cadence (straight 0.3 / 0.5 / 0.8 m/s,
+    yaw +-0.6 rad/s, strafe +-0.3 m/s, sudden stop 0.8 -> 0: velocity tracking, base height, camera bob / pitch /
+    roll, stop distance / time); 240 Hz comparison (< 5 % difference = equivalent); Go2-wall PhysX contacts
+    readable with floor contacts filtered out.
+  - P1 also checks that the asset root resolves the Go2, environment and character paths used later.
 - Step 1: enrollment capture of one character (from P6) for the downstream avatar check.
 - Step 2: `corner` indoor build + static maps; check: zero intrusion into the ROI, flow anchors aligned < 1 cm.
 - Step 3: WalkerBackend + corner crowd (10 / 20 walkers, 60 s, deterministic seeds, no wall penetration).
@@ -173,5 +192,4 @@ fb2_isaac/
 
 ## 9. Open questions
 1. WalkerBackend method (Step 0 P2) and the pass / fail rule between (a) and (b).
-2. Go2 policy and physics / render rate alignment (Step 0 P8).
-3. Who runs Step 0 (executor).
+2. Go2 policy (Step 0 P8); the rate alignment default is fixed (§4.2).
