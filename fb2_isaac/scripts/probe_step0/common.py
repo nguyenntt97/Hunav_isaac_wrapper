@@ -516,7 +516,7 @@ def unwrap_angle_deg(angles_rad: Sequence[float]) -> np.ndarray:
 
 
 def save_mp4(frames_rgb: Sequence[np.ndarray], out_path: str | Path, fps: int = 30) -> Dict[str, Any]:
-    """Encode a list of RGB uint8 frames to MP4 using imageio/ffmpeg or cv2 fallback."""
+    """Encode a list of RGB uint8 frames to MP4 (or MJPG AVI fallback on no-ffmpeg hosts)."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not frames_rgb:
@@ -528,25 +528,48 @@ def save_mp4(frames_rgb: Sequence[np.ndarray], out_path: str | Path, fps: int = 
         with imageio.get_writer(str(out), fps=fps, codec="libx264", macro_block_size=1) as w:
             for fr in frames_rgb:
                 w.append_data(np.asarray(fr, dtype=np.uint8)[..., :3])
-        return {"saved": True, "path": str(out), "frames": len(frames_rgb), "backend": "imageio"}
+        if out.is_file() and out.stat().st_size > 0:
+            return {"saved": True, "path": str(out), "frames": len(frames_rgb), "backend": "imageio"}
     except Exception as exc_imageio:
-        try:
-            import cv2
+        err_imageio = str(exc_imageio)
+    else:
+        err_imageio = "empty output"
 
-            h, w_img = frames_rgb[0].shape[:2]
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            vw = cv2.VideoWriter(str(out), fourcc, float(fps), (w_img, h))
+    try:
+        import cv2
+
+        h, w_img = frames_rgb[0].shape[:2]
+        for candidate, fourcc_str, backend in (
+            (out, "mp4v", "cv2_mp4v"),
+            (out.with_suffix(".avi"), "MJPG", "cv2_mjpg_avi"),
+        ):
+            vw = cv2.VideoWriter(str(candidate), cv2.VideoWriter_fourcc(*fourcc_str), float(fps), (w_img, h))
+            if not vw.isOpened():
+                vw.release()
+                continue
             for fr in frames_rgb:
                 vw.write(cv2.cvtColor(np.asarray(fr, dtype=np.uint8)[..., :3], cv2.COLOR_RGB2BGR))
             vw.release()
-            return {"saved": True, "path": str(out), "frames": len(frames_rgb), "backend": "cv2"}
-        except Exception as exc_cv2:
-            return {
-                "saved": False,
-                "path": str(out),
-                "frames": len(frames_rgb),
-                "error": f"imageio={exc_imageio}; cv2={exc_cv2}",
-            }
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return {
+                    "saved": True,
+                    "path": str(candidate),
+                    "frames": len(frames_rgb),
+                    "backend": backend,
+                }
+        return {
+            "saved": False,
+            "path": str(out),
+            "frames": len(frames_rgb),
+            "error": f"imageio={err_imageio}; cv2 writers failed to open",
+        }
+    except Exception as exc_cv2:
+        return {
+            "saved": False,
+            "path": str(out),
+            "frames": len(frames_rgb),
+            "error": f"imageio={err_imageio}; cv2={exc_cv2}",
+        }
 
 
 def save_png(img_rgb: np.ndarray, out_path: str | Path) -> Path:
