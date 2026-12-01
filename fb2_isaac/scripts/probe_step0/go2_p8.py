@@ -1,0 +1,1233 @@
+#!/usr/bin/env python3
+"""Step 0 Part B (P8): Physics Unitree Go2 probe in Isaac Sim 6.2.
+
+Self-contained probe (does not import Part A's common.py) that tests ONLY the
+Go2 flat-terrain locomotion policy shipped with Isaac Sim 6.2 on a bare stage:
+  - Flat UsdGeom.Mesh floor (z = 0, collider + ground friction)
+  - Straight UsdGeom.Mesh wall (collider, x = 6.5 m >= 4 m from start)
+  - DomeLight + DistantLight
+  - Articulated Go2 (Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd)
+  - Mounted pinhole RGB-D camera as a child of the Go2 base link
+    (x +0.23 m, standing height 0.43 m AGL, pitch +9.67 deg up, roll 0 deg)
+  - External follow camera for human visual verification
+
+Outputs:
+  - <out>/go2_p8.json (all numbers, true render times, contact prims, command line)
+  - <out>/videos/<trial>_mounted.mp4 and <trial>_external.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import yaml
+
+# Import sibling pure-Python math / metric helpers without modifying sys.path globally.
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from go2_metrics import (  # noqa: E402
+    body_rpy_deg,
+    build_render_schedule,
+    camera_mount_rotmat_usd,
+    camera_world_pitch_roll_deg,
+    classify_contact_pair,
+    compare_200_vs_240,
+    compute_steady_metrics,
+    compute_sudden_stop_metrics,
+    d435i_usd_camera_params,
+    world_vec_to_body,
+)
+
+
+def _parse_args() -> argparse.Namespace:
+    default_cfg = os.path.abspath(
+        os.path.join(_THIS_DIR, "..", "..", "configs", "probe_step0_b.yaml")
+    )
+    p = argparse.ArgumentParser(description="Step 0 P8: Isaac Sim 6.2 physics Go2 probe.")
+    p.add_argument("--config", default=default_cfg, help="Path to probe_step0_b.yaml")
+    p.add_argument(
+        "--out",
+        default=os.path.expanduser("~/output/isaac_step0_probe/b"),
+        help="Output directory for go2_p8.json and videos/",
+    )
+    p.add_argument(
+        "--skip-videos",
+        action="store_true",
+        help="Skip writing mp4 videos (telemetry still collected at render cadence).",
+    )
+    return p.parse_args()
+
+
+class _VideoWriter:
+    """Best-effort MP4 writer: imageio -> cv2 -> ffmpeg pipe -> PNG fallback."""
+
+    def __init__(self, path: str, width: int, height: int, fps: int = 30) -> None:
+        self.path = path
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = int(fps)
+        self.backend = "none"
+        self._writer: Any = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._frame_count = 0
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            import imageio.v2 as imageio
+
+            self._writer = imageio.get_writer(self.path, fps=self.fps, codec="libx264")
+            self.backend = "imageio"
+            return
+        except Exception:
+            self._writer = None
+
+        try:
+            import cv2
+
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            w = cv2.VideoWriter(self.path, fourcc, float(self.fps), (self.width, self.height))
+            if w.isOpened():
+                self._writer = w
+                self.backend = "cv2"
+                return
+        except Exception:
+            self._writer = None
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{self.width}x{self.height}",
+                "-r",
+                str(self.fps),
+                "-i",
+                "-",
+                "-an",
+                "-vcodec",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                self.path,
+            ]
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.backend = "ffmpeg"
+
+    def write(self, rgb_u8: np.ndarray) -> None:
+        frame = np.ascontiguousarray(rgb_u8[..., :3], dtype=np.uint8)
+        if self.backend == "imageio" and self._writer is not None:
+            self._writer.append_data(frame)
+        elif self.backend == "cv2" and self._writer is not None:
+            self._writer.write(frame[..., ::-1])
+        elif self.backend == "ffmpeg" and self._proc is not None and self._proc.stdin is not None:
+            self._proc.stdin.write(frame.tobytes())
+        self._frame_count += 1
+
+    def close(self) -> Dict[str, Any]:
+        try:
+            if self.backend == "imageio" and self._writer is not None:
+                self._writer.close()
+            elif self.backend == "cv2" and self._writer is not None:
+                self._writer.release()
+            elif self.backend == "ffmpeg" and self._proc is not None:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+                self._proc.wait(timeout=30)
+        except Exception:
+            pass
+        return {
+            "path": self.path,
+            "backend": self.backend,
+            "frames": self._frame_count,
+            "exists": os.path.isfile(self.path),
+            "size_bytes": os.path.getsize(self.path) if os.path.isfile(self.path) else 0,
+        }
+
+
+def _to_numpy(arr: Any) -> np.ndarray:
+    if isinstance(arr, np.ndarray):
+        return arr
+    if hasattr(arr, "detach"):
+        return arr.detach().cpu().numpy()
+    if hasattr(arr, "numpy"):
+        return arr.numpy()
+    return np.asarray(arr)
+
+
+def _create_flat_mesh_floor(stage: Any, cfg: Dict[str, Any]) -> str:
+    from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, UsdShade, Vt
+
+    s = float(cfg["floor_size_m"]) * 0.5
+    z = float(cfg["floor_z_m"])
+    prim_path = "/World/Floor"
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreatePointsAttr(
+        Vt.Vec3fArray(
+            [
+                Gf.Vec3f(-s, -s, z),
+                Gf.Vec3f(s, -s, z),
+                Gf.Vec3f(s, s, z),
+                Gf.Vec3f(-s, s, z),
+            ]
+        )
+    )
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray([4]))
+    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray([0, 1, 2, 3]))
+    mesh.CreateNormalsAttr(Vt.Vec3fArray([Gf.Vec3f(0.0, 0.0, 1.0)] * 4))
+    mesh.SetNormalsInterpolation("vertex")
+    mesh.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(-s, -s, z), Gf.Vec3f(s, s, z)]))
+    mesh.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(0.45, 0.46, 0.48)]))
+
+    prim = mesh.GetPrim()
+    UsdPhysics.CollisionAPI.Apply(prim)
+    PhysxSchema.PhysxCollisionAPI.Apply(prim)
+
+    mat_path = "/World/Looks/FloorPhysicsMaterial"
+    mat = UsdShade.Material.Define(stage, mat_path)
+    pmat = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
+    pmat.CreateStaticFrictionAttr().Set(float(cfg["floor_static_friction"]))
+    pmat.CreateDynamicFrictionAttr().Set(float(cfg["floor_dynamic_friction"]))
+    pmat.CreateRestitutionAttr().Set(float(cfg["floor_restitution"]))
+    UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+        mat,
+        bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+        materialPurpose="physics",
+    )
+    return prim_path
+
+
+def _create_mesh_wall(stage: Any, wall_cfg: Dict[str, Any]) -> str:
+    from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics, Vt
+
+    x0 = float(wall_cfg["x_m"])
+    thick = float(wall_cfg["thickness_m"])
+    half_y = float(wall_cfg["length_m"]) * 0.5
+    yc = float(wall_cfg.get("y_center_m", 0.0))
+    h = float(wall_cfg["height_m"])
+
+    # Wall front face sits at x = x0, extending to x0 + thick
+    x1 = x0 + thick
+    y0, y1 = yc - half_y, yc + half_y
+    z0, z1 = 0.0, h
+
+    pts = [
+        Gf.Vec3f(x0, y0, z0),  # 0
+        Gf.Vec3f(x1, y0, z0),  # 1
+        Gf.Vec3f(x1, y1, z0),  # 2
+        Gf.Vec3f(x0, y1, z0),  # 3
+        Gf.Vec3f(x0, y0, z1),  # 4
+        Gf.Vec3f(x1, y0, z1),  # 5
+        Gf.Vec3f(x1, y1, z1),  # 6
+        Gf.Vec3f(x0, y1, z1),  # 7
+    ]
+    faces = [
+        0, 3, 2, 1,  # bottom
+        4, 5, 6, 7,  # top
+        0, 4, 7, 3,  # front (-X, facing robot)
+        1, 2, 6, 5,  # back (+X)
+        0, 1, 5, 4,  # side (-Y)
+        3, 7, 6, 2,  # side (+Y)
+    ]
+
+    prim_path = "/World/Wall"
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreatePointsAttr(Vt.Vec3fArray(pts))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray([4] * 6))
+    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray(faces))
+    mesh.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(x0, y0, z0), Gf.Vec3f(x1, y1, z1)]))
+    mesh.CreateDisplayColorAttr(Vt.Vec3fArray([Gf.Vec3f(0.75, 0.35, 0.25)]))
+
+    prim = mesh.GetPrim()
+    UsdPhysics.CollisionAPI.Apply(prim)
+    PhysxSchema.PhysxCollisionAPI.Apply(prim)
+    cr = PhysxSchema.PhysxContactReportAPI.Apply(prim)
+    cr.CreateThresholdAttr().Set(0.0)
+    return prim_path
+
+
+def _create_lights(stage: Any, light_cfg: Dict[str, Any]) -> None:
+    from pxr import Gf, UsdGeom, UsdLux
+
+    dome = UsdLux.DomeLight.Define(stage, "/World/DomeLight")
+    dome.CreateIntensityAttr().Set(float(light_cfg["dome_intensity"]))
+
+    distant = UsdLux.DistantLight.Define(stage, "/World/DistantLight")
+    distant.CreateIntensityAttr().Set(float(light_cfg["distant_intensity"]))
+    xf = UsdGeom.Xformable(distant.GetPrim())
+    xf.ClearXformOpOrder()
+    xf.AddRotateXYZOp().Set(Gf.Vec3f(-45.0, 20.0, 30.0))
+
+
+def _deinstance_prim(stage: Any, root_path: str) -> int:
+    from pxr import Usd
+
+    root = stage.GetPrimAtPath(root_path)
+    if not root or not root.IsValid():
+        return 0
+    count = 0
+    for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+        if prim.IsInstance():
+            prim.SetInstanceable(False)
+            count += 1
+    return count
+
+
+def _enable_robot_contact_reports(stage: Any, root_path: str) -> List[str]:
+    from pxr import PhysxSchema, Usd, UsdPhysics
+
+    root = stage.GetPrimAtPath(root_path)
+    enabled: List[str] = []
+    if not root or not root.IsValid():
+        return enabled
+    for prim in Usd.PrimRange(root):
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            cr = PhysxSchema.PhysxContactReportAPI.Apply(prim)
+            cr.CreateThresholdAttr().Set(0.0)
+            enabled.append(str(prim.GetPath()))
+    return enabled
+
+
+def _find_go2_base_prim(stage: Any, root_path: str) -> str:
+    from pxr import Usd, UsdPhysics
+
+    for suffix in ("/base", "/trunk"):
+        cand = stage.GetPrimAtPath(root_path + suffix)
+        if cand and cand.IsValid():
+            return str(cand.GetPath())
+    root = stage.GetPrimAtPath(root_path)
+    if root and root.IsValid():
+        for prim in Usd.PrimRange(root):
+            if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return str(prim.GetPath())
+    return root_path
+
+
+def _define_mounted_camera(
+    stage: Any,
+    base_prim_path: str,
+    cam_cfg: Dict[str, Any],
+    local_z_m: float,
+) -> str:
+    from pxr import Gf, UsdGeom
+
+    cam_path = f"{base_prim_path}/D435i"
+    cam = UsdGeom.Camera.Define(stage, cam_path)
+    params = d435i_usd_camera_params(
+        width=int(cam_cfg["width"]),
+        height=int(cam_cfg["height"]),
+        fx=float(cam_cfg["fx"]),
+        fy=float(cam_cfg["fy"]),
+        cx=float(cam_cfg["cx"]),
+        cy=float(cam_cfg["cy"]),
+        horizontal_aperture_mm=float(cam_cfg["horizontal_aperture_mm"]),
+    )
+    cam.CreateFocalLengthAttr().Set(params["focal_length_mm"])
+    cam.CreateHorizontalApertureAttr().Set(params["horizontal_aperture_mm"])
+    cam.CreateVerticalApertureAttr().Set(params["vertical_aperture_mm"])
+    cam.CreateHorizontalApertureOffsetAttr().Set(params["horizontal_aperture_offset_mm"])
+    cam.CreateVerticalApertureOffsetAttr().Set(params["vertical_aperture_offset_mm"])
+    clip = cam_cfg["clipping_range"]
+    cam.CreateClippingRangeAttr().Set(Gf.Vec2f(float(clip[0]), float(clip[1])))
+
+    _set_mounted_camera_local_xform(
+        stage,
+        cam_path,
+        mount_x_m=float(cam_cfg["mount_x_m"]),
+        mount_y_m=float(cam_cfg.get("mount_y_m", 0.0)),
+        mount_z_m=float(local_z_m),
+        pitch_up_deg=float(cam_cfg["pitch_up_deg"]),
+        roll_deg=float(cam_cfg.get("roll_deg", 0.0)),
+    )
+    return cam_path
+
+
+def _set_mounted_camera_local_xform(
+    stage: Any,
+    cam_path: str,
+    mount_x_m: float,
+    mount_y_m: float,
+    mount_z_m: float,
+    pitch_up_deg: float,
+    roll_deg: float,
+) -> None:
+    from pxr import Gf, UsdGeom
+
+    R = camera_mount_rotmat_usd(pitch_up_deg=pitch_up_deg, roll_deg=roll_deg)
+    # Gf.Matrix4d uses row-vector convention: local_row @ M = parent_row.
+    # For column-vector transform p_parent = R @ p_local + t, the row-vector matrix is:
+    # [[R^T, 0], [t^T, 1]]
+    m = Gf.Matrix4d(
+        float(R[0, 0]), float(R[1, 0]), float(R[2, 0]), 0.0,
+        float(R[0, 1]), float(R[1, 1]), float(R[2, 1]), 0.0,
+        float(R[0, 2]), float(R[1, 2]), float(R[2, 2]), 0.0,
+        float(mount_x_m), float(mount_y_m), float(mount_z_m), 1.0,
+    )
+    prim = stage.GetPrimAtPath(cam_path)
+    xf = UsdGeom.Xformable(prim)
+    xf.ClearXformOpOrder()
+    xf.AddTransformOp().Set(m)
+
+
+def _define_external_camera(stage: Any) -> str:
+    from pxr import Gf, UsdGeom
+
+    cam_path = "/World/ExternalCam"
+    cam = UsdGeom.Camera.Define(stage, cam_path)
+    cam.CreateFocalLengthAttr().Set(18.0)
+    cam.CreateHorizontalApertureAttr().Set(20.955)
+    cam.CreateVerticalApertureAttr().Set(20.955 * 480.0 / 640.0)
+    cam.CreateClippingRangeAttr().Set(Gf.Vec2f(0.05, 100.0))
+    return cam_path
+
+
+def _update_external_camera(
+    stage: Any,
+    cam_path: str,
+    robot_pos: Sequence[float],
+    offset_m: Sequence[float],
+    lookat_z_offset_m: float,
+) -> None:
+    from pxr import Gf, UsdGeom
+
+    eye = Gf.Vec3d(
+        float(robot_pos[0]) + float(offset_m[0]),
+        float(robot_pos[1]) + float(offset_m[1]),
+        float(offset_m[2]),
+    )
+    target = Gf.Vec3d(
+        float(robot_pos[0]),
+        float(robot_pos[1]),
+        float(lookat_z_offset_m),
+    )
+    view = Gf.Matrix4d().SetLookAt(eye, target, Gf.Vec3d(0.0, 0.0, 1.0))
+    prim = stage.GetPrimAtPath(cam_path)
+    xf = UsdGeom.Xformable(prim)
+    xf.ClearXformOpOrder()
+    xf.AddTransformOp().Set(view.GetInverse())
+
+
+def _read_camera_world_pose(stage: Any, cam_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (cam_world_pos[3], R_w_usd[3,3]) from USD world transform."""
+    from pxr import Usd, UsdGeom
+
+    prim = stage.GetPrimAtPath(cam_path)
+    cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    mat = cache.GetLocalToWorldTransform(prim)
+    t = mat.ExtractTranslation()
+    # Row-vector matrix M has basis vectors in its first 3 rows; column-vector R = M[:3,:3]^T
+    R = np.array(
+        [
+            [float(mat[0][0]), float(mat[1][0]), float(mat[2][0])],
+            [float(mat[0][1]), float(mat[1][1]), float(mat[2][1])],
+            [float(mat[0][2]), float(mat[1][2]), float(mat[2][2])],
+        ],
+        dtype=np.float64,
+    )
+    # Orthonormalize against any tiny scale/floating drift
+    u, _, vt = np.linalg.svd(R)
+    R = u @ vt
+    if np.linalg.det(R) < 0:
+        u[:, -1] *= -1.0
+        R = u @ vt
+    return np.array([float(t[0]), float(t[1]), float(t[2])], dtype=np.float64), R
+
+
+class _ContactAccumulator:
+    """Collects PhysX contact reports every physics step and filters floor vs wall."""
+
+    def __init__(
+        self,
+        robot_prefix: str = "/World/Go2",
+        floor_prefix: str = "/World/Floor",
+        wall_prefix: str = "/World/Wall",
+    ) -> None:
+        self.robot_prefix = robot_prefix
+        self.floor_prefix = floor_prefix
+        self.wall_prefix = wall_prefix
+        self.current_sim_time_s = 0.0
+        self.reset_trial()
+
+    def reset_trial(self) -> None:
+        self.foot_floor_events = 0
+        self.body_floor_events = 0
+        self.step_body_floor_events = 0
+        self.wall_events: List[Dict[str, Any]] = []
+        self.wall_contact_pairs: Dict[str, int] = {}
+        self.first_wall_contact_s: Optional[float] = None
+        self.raw_headers_seen = 0
+
+    def pop_step_body_floor_events(self) -> int:
+        n = self.step_body_floor_events
+        self.step_body_floor_events = 0
+        return n
+
+    def on_contact_report(self, contact_headers: Any, contact_data: Any) -> None:
+        from pxr import PhysicsSchemaTools
+
+        for header in contact_headers:
+            self.raw_headers_seen += 1
+            a0 = str(PhysicsSchemaTools.intToSdfPath(header.actor0))
+            a1 = str(PhysicsSchemaTools.intToSdfPath(header.actor1))
+            c0 = (
+                str(PhysicsSchemaTools.intToSdfPath(header.collider0))
+                if hasattr(header, "collider0")
+                else a0
+            )
+            c1 = (
+                str(PhysicsSchemaTools.intToSdfPath(header.collider1))
+                if hasattr(header, "collider1")
+                else a1
+            )
+            # Check both collider and actor paths so nested meshes match
+            kind = classify_contact_pair(
+                c0, c1, self.robot_prefix, self.floor_prefix, self.wall_prefix
+            )
+            if kind == "other":
+                kind = classify_contact_pair(
+                    a0, a1, self.robot_prefix, self.floor_prefix, self.wall_prefix
+                )
+
+            if kind == "foot_floor":
+                self.foot_floor_events += 1
+            elif kind == "body_floor":
+                self.body_floor_events += 1
+                self.step_body_floor_events += 1
+            elif kind == "go2_wall":
+                pair_key = f"{c0} <-> {c1}"
+                self.wall_contact_pairs[pair_key] = self.wall_contact_pairs.get(pair_key, 0) + 1
+                if self.first_wall_contact_s is None:
+                    self.first_wall_contact_s = float(self.current_sim_time_s)
+                if len(self.wall_events) < 200:
+                    self.wall_events.append(
+                        {
+                            "t_s": round(float(self.current_sim_time_s), 6),
+                            "actor0": a0,
+                            "actor1": a1,
+                            "collider0": c0,
+                            "collider1": c1,
+                            "num_contact_data": int(getattr(header, "num_contact_data", 0)),
+                            "event_type": str(getattr(header, "type", "")),
+                        }
+                    )
+
+
+def _inspect_shipped_go2(root: str, robot_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    import omni.client
+    import omni.kit.app
+    import isaacsim.robot.policy.examples.robots as policy_robots
+
+    info: Dict[str, Any] = {"assets_root": root, "asset_checks": {}}
+    for key, rel in [
+        ("isaaclab_go2", robot_cfg["usd_rel_path"]),
+        ("robots_go2", robot_cfg["alt_usd_rel_path"]),
+    ]:
+        url = f"{root.rstrip('/')}/{rel}"
+        res, entry = omni.client.stat(url)
+        ok = res == omni.client.Result.OK
+        info["asset_checks"][key] = {
+            "url": url,
+            "resolved": bool(ok),
+            "result": str(res),
+            "size_bytes": int(entry.size) if ok and entry is not None else None,
+        }
+
+    ext_mgr = omni.kit.app.get_app().get_extension_manager()
+    for ext in ext_mgr.get_extensions():
+        if ext.get("name") == "isaacsim.robot.policy.examples":
+            info["extension"] = {
+                "id": ext.get("id"),
+                "name": ext.get("name"),
+                "version": ext.get("version"),
+                "path": ext.get("path"),
+            }
+            break
+
+    cls = policy_robots.Go2FlatTerrainPolicy
+    src_lines = inspect.getsource(cls).splitlines()
+    info["policy_class"] = f"{cls.__module__}.{cls.__qualname__}"
+    info["policy_source_file"] = inspect.getsourcefile(cls)
+    info["policy_init_signature"] = str(inspect.signature(cls.__init__))
+    info["policy_asset_lines"] = [
+        ln.strip()
+        for ln in src_lines
+        if any(tok in ln.lower() for tok in ("usd", "policy", "env", "go2", "asset"))
+    ][:40]
+    return info
+
+
+def main() -> int:
+    args = _parse_args()
+    with open(args.config, "r", encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+
+    os.makedirs(args.out, exist_ok=True)
+    video_dir = os.path.join(args.out, "videos")
+    os.makedirs(video_dir, exist_ok=True)
+
+    sim_cfg = cfg["sim"]
+    from isaacsim import SimulationApp
+
+    app = SimulationApp(
+        {
+            "headless": bool(sim_cfg["headless"]),
+            "multi_gpu": bool(sim_cfg["multi_gpu"]),
+            "active_gpu": int(sim_cfg["active_gpu"]),
+            "width": int(sim_cfg["width"]),
+            "height": int(sim_cfg["height"]),
+        }
+    )
+
+    result: Dict[str, Any] = {
+        "command": " ".join(sys.argv),
+        "config_path": os.path.abspath(args.config),
+        "out_dir": os.path.abspath(args.out),
+        "started_unix_s": time.time(),
+        "isaac_version": None,
+        "inspection": {},
+        "camera_mount": {},
+        "policy_walks": None,
+        "stopped_early_reason": None,
+        "trials_200hz": {},
+        "trials_240hz": {},
+        "comparison_200_vs_240": None,
+        "wall_contact": None,
+        "videos": {},
+    }
+
+    try:
+        import omni.kit.app
+        import omni.physx
+        import omni.replicator.core as rep
+        import omni.usd
+        import torch
+        from isaacsim.core.api import World
+        from isaacsim.core.version import get_version
+        from isaacsim.storage.native import get_assets_root_path
+
+        ext_mgr = omni.kit.app.get_app().get_extension_manager()
+        if not ext_mgr.is_extension_enabled("isaacsim.robot.policy.examples"):
+            ext_mgr.set_extension_enabled_immediate("isaacsim.robot.policy.examples", True)
+
+        from isaacsim.robot.policy.examples.robots import Go2FlatTerrainPolicy
+
+        result["isaac_version"] = list(get_version())
+        assets_root = get_assets_root_path()
+        if not assets_root:
+            raise RuntimeError("get_assets_root_path() returned empty/None")
+
+        result["inspection"] = _inspect_shipped_go2(assets_root, cfg["robot"])
+        print(
+            f"[go2_p8] Isaac Sim {result['isaac_version']} | policy={result['inspection']['policy_class']}",
+            flush=True,
+        )
+
+        # Build bare stage inside World
+        primary_hz = int(cfg["timing"]["primary"]["physics_hz"])
+        primary_dt = 1.0 / float(primary_hz)
+        world = World(
+            stage_units_in_meters=1.0,
+            physics_dt=primary_dt,
+            rendering_dt=primary_dt,
+            backend="torch",
+            device="cuda",
+        )
+        stage = omni.usd.get_context().get_stage()
+        floor_path = _create_flat_mesh_floor(stage, cfg["stage"])
+        wall_path = _create_mesh_wall(stage, cfg["stage"]["wall"])
+        _create_lights(stage, cfg["stage"]["lighting"])
+
+        robot_cfg = cfg["robot"]
+        go2_usd_url = f"{assets_root.rstrip('/')}/{robot_cfg['usd_rel_path']}"
+        spawn_pos = [float(x) for x in robot_cfg["spawn_pos"]]
+        spawn_quat = [float(x) for x in robot_cfg["spawn_quat_wxyz"]]
+
+        # Instantiate ONLY Isaac Sim 6.2's shipped policy (no policy_path / env_config_path override)
+        go2_policy = Go2FlatTerrainPolicy(
+            prim_path=robot_cfg["prim_path"],
+            name="go2",
+            usd_path=go2_usd_url,
+            position=np.array(spawn_pos, dtype=np.float64),
+            orientation=np.array(spawn_quat, dtype=np.float64),
+        )
+        if robot_cfg.get("deinstance", True):
+            n_deinst = _deinstance_prim(stage, robot_cfg["prim_path"])
+            result["inspection"]["deinstanced_prims"] = n_deinst
+
+        contact_prims = _enable_robot_contact_reports(stage, robot_cfg["prim_path"])
+        result["inspection"]["contact_report_robot_prims"] = contact_prims
+        result["inspection"]["policy_decimation"] = getattr(go2_policy, "_decimation", None)
+        result["inspection"]["policy_action_scale"] = getattr(go2_policy, "_action_scale", None)
+        env_params = getattr(go2_policy, "policy_env_params", None)
+        if isinstance(env_params, dict):
+            result["inspection"]["policy_env_sim_dt"] = env_params.get("sim", {}).get("dt")
+            result["inspection"]["policy_env_decimation"] = env_params.get("decimation")
+            result["inspection"]["policy_env_usd_path"] = (
+                env_params.get("scene", {}).get("robot", {}).get("spawn", {}).get("usd_path")
+            )
+
+        base_prim_path = _find_go2_base_prim(stage, robot_cfg["prim_path"])
+        cam_cfg = cfg["camera"]
+        init_local_z = float(cam_cfg["target_standing_height_m"]) - float(
+            cam_cfg["default_standing_base_z_m"]
+        )
+        mounted_cam_path = _define_mounted_camera(stage, base_prim_path, cam_cfg, init_local_z)
+        ext_cam_path = _define_external_camera(stage)
+        result["camera_mount"]["base_prim_path"] = base_prim_path
+        result["camera_mount"]["mounted_cam_path"] = mounted_cam_path
+        result["camera_mount"]["initial_local_z_m"] = init_local_z
+
+        # Replicator render products
+        rp_mounted = rep.create.render_product(
+            mounted_cam_path, (int(cam_cfg["width"]), int(cam_cfg["height"]))
+        )
+        ann_mounted = rep.AnnotatorRegistry.get_annotator("rgb")
+        ann_mounted.attach(rp_mounted)
+
+        ext_cfg = cfg["external_camera"]
+        rp_ext = rep.create.render_product(
+            ext_cam_path, (int(ext_cfg["width"]), int(ext_cfg["height"]))
+        )
+        ann_ext = rep.AnnotatorRegistry.get_annotator("rgb")
+        ann_ext.attach(rp_ext)
+
+        # Contact report subscription
+        contacts = _ContactAccumulator(
+            robot_prefix=robot_cfg["prim_path"],
+            floor_prefix=floor_path,
+            wall_prefix=wall_path,
+        )
+        physx_sim = omni.physx.get_physx_simulation_interface()
+        contact_sub = physx_sim.subscribe_contact_report_events(contacts.on_contact_report)
+
+        # Physics callback state
+        cb_state: Dict[str, Any] = {
+            "ready": False,
+            "cmd": np.zeros(3, dtype=np.float32),
+            "cmd_tensor": None,
+            "sim_time_s": 0.0,
+            "policy_calls": 0,
+            "use_tensor_cmd": True,
+        }
+
+        def _on_physics_step(step_size: float) -> None:
+            cb_state["sim_time_s"] += float(step_size)
+            contacts.current_sim_time_s = cb_state["sim_time_s"]
+
+            robot = go2_policy.robot
+            if hasattr(robot, "is_physics_tensor_entity_valid") and not robot.is_physics_tensor_entity_valid():
+                cb_state["ready"] = False
+
+            if not cb_state["ready"]:
+                cb_state["ready"] = True
+                go2_policy.initialize()
+                go2_policy.post_reset()
+                return
+
+            cmd_np = cb_state["cmd"]
+            if cb_state["use_tensor_cmd"]:
+                try:
+                    dev = torch.device(str(getattr(robot, "_device", "cuda:0")))
+                    if cb_state["cmd_tensor"] is None or cb_state["cmd_tensor"].device != dev:
+                        cb_state["cmd_tensor"] = torch.zeros(3, dtype=torch.float32, device=dev)
+                    cb_state["cmd_tensor"][0] = float(cmd_np[0])
+                    cb_state["cmd_tensor"][1] = float(cmd_np[1])
+                    cb_state["cmd_tensor"][2] = float(cmd_np[2])
+                    go2_policy.forward(step_size, cb_state["cmd_tensor"])
+                    cb_state["policy_calls"] += 1
+                    return
+                except TypeError:
+                    cb_state["use_tensor_cmd"] = False
+            go2_policy.forward(step_size, cmd_np)
+            cb_state["policy_calls"] += 1
+
+        world.add_physics_callback("go2_p8_policy", _on_physics_step)
+
+        def _read_robot_state() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            robot = go2_policy.robot
+            if hasattr(robot, "get_world_poses"):
+                pos, quat = robot.get_world_poses()
+                lin_v, ang_v = robot.get_velocities()
+                return (
+                    _to_numpy(pos)[0].astype(np.float64),
+                    _to_numpy(quat)[0].astype(np.float64),
+                    _to_numpy(lin_v)[0].astype(np.float64),
+                    _to_numpy(ang_v)[0].astype(np.float64),
+                )
+            pos, quat = robot.get_world_pose()
+            lin_v = robot.get_linear_velocity()
+            ang_v = robot.get_angular_velocity()
+            return (
+                _to_numpy(pos).astype(np.float64),
+                _to_numpy(quat).astype(np.float64),
+                _to_numpy(lin_v).astype(np.float64),
+                _to_numpy(ang_v).astype(np.float64),
+            )
+
+        def _reset_and_settle(
+            physics_hz: int,
+            start_pos: Sequence[float],
+            settle_s: float,
+        ) -> float:
+            dt = 1.0 / float(physics_hz)
+            world.set_simulation_dt(physics_dt=dt, rendering_dt=dt)
+            cb_state["ready"] = False
+            cb_state["cmd"] = np.zeros(3, dtype=np.float32)
+            cb_state["sim_time_s"] = 0.0
+            cb_state["policy_calls"] = 0
+            contacts.reset_trial()
+
+            world.reset()
+            # Reposition robot root if requested start_pos differs from default spawn
+            robot = go2_policy.robot
+            try:
+                if hasattr(robot, "set_world_poses"):
+                    import warp as wp
+
+                    dev = str(getattr(robot, "_device", "cuda:0"))
+                    p_t = torch.tensor([list(start_pos)], dtype=torch.float32, device=dev)
+                    q_t = torch.tensor([list(spawn_quat)], dtype=torch.float32, device=dev)
+                    robot.set_world_poses(
+                        positions=wp.from_torch(p_t), orientations=wp.from_torch(q_t)
+                    )
+                elif hasattr(robot, "set_world_pose"):
+                    robot.set_world_pose(
+                        position=np.array(start_pos, dtype=np.float64),
+                        orientation=np.array(spawn_quat, dtype=np.float64),
+                    )
+            except Exception as exc:
+                print(f"[go2_p8] WARNING: set_world_pose failed ({exc}); using spawn_pos", flush=True)
+
+            n_settle = int(round(settle_s * physics_hz))
+            z_samples: List[float] = []
+            for i in range(n_settle):
+                world.step(render=(i == n_settle - 1))
+                if i >= n_settle // 2:
+                    pos, _, _, _ = _read_robot_state()
+                    z_samples.append(float(pos[2]))
+            standing_z = float(np.mean(z_samples)) if z_samples else float(cam_cfg["default_standing_base_z_m"])
+            return standing_z
+
+        # Initial settle to calibrate exact mounted camera Z so standing camera height == 0.43 m
+        standing_z_cal = _reset_and_settle(
+            physics_hz=primary_hz,
+            start_pos=spawn_pos,
+            settle_s=float(cfg["commands"]["settle_s"]),
+        )
+        cal_local_z = float(cam_cfg["target_standing_height_m"]) - standing_z_cal
+        _set_mounted_camera_local_xform(
+            stage,
+            mounted_cam_path,
+            mount_x_m=float(cam_cfg["mount_x_m"]),
+            mount_y_m=float(cam_cfg.get("mount_y_m", 0.0)),
+            mount_z_m=cal_local_z,
+            pitch_up_deg=float(cam_cfg["pitch_up_deg"]),
+            roll_deg=float(cam_cfg.get("roll_deg", 0.0)),
+        )
+        world.step(render=True)
+        cam_pos_cal, R_cam_cal = _read_camera_world_pose(stage, mounted_cam_path)
+        cam_pitch_cal, cam_roll_cal = camera_world_pitch_roll_deg(R_cam_cal)
+        result["camera_mount"].update(
+            {
+                "standing_base_z_m": standing_z_cal,
+                "calibrated_local_z_m": cal_local_z,
+                "verified_standing_cam_z_m": float(cam_pos_cal[2]),
+                "verified_standing_cam_pitch_up_deg": float(cam_pitch_cal),
+                "verified_standing_cam_roll_deg": float(cam_roll_cal),
+            }
+        )
+        print(
+            f"[go2_p8] Standing base_z={standing_z_cal:.4f} m -> mounted cam_z={cam_pos_cal[2]:.4f} m, "
+            f"pitch_up={cam_pitch_cal:.2f} deg, roll={cam_roll_cal:.2f} deg",
+            flush=True,
+        )
+
+        def _run_trial(
+            trial_name: str,
+            tag_prefix: str,
+            physics_hz: int,
+            cadence: Sequence[int],
+            cmd: Sequence[float],
+            duration_s: float,
+            start_pos: Sequence[float],
+            switch_to_zero_at_s: Optional[float] = None,
+            stop_after_wall_contact_s: Optional[float] = None,
+        ) -> Dict[str, Any]:
+            _reset_and_settle(
+                physics_hz=physics_hz,
+                start_pos=start_pos,
+                settle_s=float(cfg["commands"]["settle_s"]),
+            )
+            cb_state["sim_time_s"] = 0.0
+            cb_state["policy_calls"] = 0
+            contacts.reset_trial()
+
+            schedule = build_render_schedule(physics_hz, cadence, duration_s)
+            dt = 1.0 / float(physics_hz)
+            vid_key = f"{tag_prefix}_{trial_name}"
+
+            w_mounted: Optional[_VideoWriter] = None
+            w_ext: Optional[_VideoWriter] = None
+            if not args.skip_videos:
+                if cfg["video"].get("record_mounted", True):
+                    w_mounted = _VideoWriter(
+                        os.path.join(video_dir, f"{vid_key}_mounted.mp4"),
+                        int(cam_cfg["width"]),
+                        int(cam_cfg["height"]),
+                        int(cfg["video"]["fps"]),
+                    )
+                if cfg["video"].get("record_external", True):
+                    w_ext = _VideoWriter(
+                        os.path.join(video_dir, f"{vid_key}_external.mp4"),
+                        int(ext_cfg["width"]),
+                        int(ext_cfg["height"]),
+                        int(cfg["video"]["fps"]),
+                    )
+
+            samples: List[Dict[str, Any]] = []
+            render_times_s: List[float] = []
+            step_counter = 0
+
+            for entry in schedule:
+                substeps = int(entry["substeps"])
+                for s_idx in range(substeps):
+                    t_cur = step_counter * dt
+                    if switch_to_zero_at_s is not None and t_cur >= switch_to_zero_at_s:
+                        cb_state["cmd"] = np.zeros(3, dtype=np.float32)
+                    else:
+                        cb_state["cmd"] = np.array(cmd, dtype=np.float32)
+
+                    is_render = s_idx == (substeps - 1)
+                    if is_render:
+                        pos_pre, _, _, _ = _read_robot_state()
+                        _update_external_camera(
+                            stage,
+                            ext_cam_path,
+                            pos_pre,
+                            ext_cfg["offset_m"],
+                            float(ext_cfg["lookat_z_offset_m"]),
+                        )
+                    world.step(render=is_render)
+                    step_counter += 1
+
+                    # Record telemetry at every physics step for crisp stop-time / steady-state accuracy
+                    pos, quat, lin_v, ang_v = _read_robot_state()
+                    vel_b = world_vec_to_body(lin_v, quat)
+                    ang_b = world_vec_to_body(ang_v, quat)
+                    rpy = body_rpy_deg(quat)
+                    cam_pos, R_cam = _read_camera_world_pose(stage, mounted_cam_path)
+                    cam_pitch, cam_roll = camera_world_pitch_roll_deg(R_cam)
+
+                    t_now = round(step_counter * dt, 9)
+                    samples.append(
+                        {
+                            "step": step_counter,
+                            "t": t_now,
+                            "rendered": is_render,
+                            "base_pos": pos.tolist(),
+                            "base_quat_wxyz": quat.tolist(),
+                            "base_rpy_deg": [float(rpy[0]), float(rpy[1]), float(rpy[2])],
+                            "vel_body": vel_b.tolist(),
+                            "ang_vel_body": ang_b.tolist(),
+                            "cam_pos": cam_pos.tolist(),
+                            "cam_pitch_up_deg": float(cam_pitch),
+                            "cam_roll_deg": float(cam_roll),
+                            "body_floor_contacts": contacts.pop_step_body_floor_events(),
+                        }
+                    )
+
+                    if is_render:
+                        render_times_s.append(t_now)
+                        if w_mounted is not None:
+                            rgb_m = _to_numpy(ann_mounted.get_data())
+                            if rgb_m.ndim == 3 and rgb_m.shape[0] > 0:
+                                w_mounted.write(rgb_m)
+                        if w_ext is not None:
+                            rgb_e = _to_numpy(ann_ext.get_data())
+                            if rgb_e.ndim == 3 and rgb_e.shape[0] > 0:
+                                w_ext.write(rgb_e)
+
+                if (
+                    stop_after_wall_contact_s is not None
+                    and contacts.first_wall_contact_s is not None
+                    and (step_counter * dt - contacts.first_wall_contact_s) >= stop_after_wall_contact_s
+                ):
+                    break
+
+            vid_info: Dict[str, Any] = {}
+            if w_mounted is not None:
+                vid_info["mounted"] = w_mounted.close()
+            if w_ext is not None:
+                vid_info["external"] = w_ext.close()
+            result["videos"][vid_key] = vid_info
+
+            return {
+                "physics_hz": physics_hz,
+                "cadence": list(cadence),
+                "policy_calls": cb_state["policy_calls"],
+                "n_rendered_frames": len(render_times_s),
+                "render_times_s": render_times_s,
+                "samples": samples,
+                "contacts": {
+                    "raw_headers_seen": contacts.raw_headers_seen,
+                    "foot_floor_events_filtered": contacts.foot_floor_events,
+                    "body_floor_events": contacts.body_floor_events,
+                    "first_wall_contact_s": contacts.first_wall_contact_s,
+                    "wall_contact_pairs": dict(contacts.wall_contact_pairs),
+                    "wall_events_sample": contacts.wall_events[:30],
+                },
+            }
+
+        walk_gate = cfg["walk_gate"]
+        primary_cadence = cfg["timing"]["primary"]["render_cadence"]
+
+        # 1. Run 200 Hz trials
+        policy_walks = True
+        for trial in cfg["commands"]["trials_200hz"]:
+            tname = trial["name"]
+            ttype = trial["type"]
+            cmd = trial["cmd"]
+            print(f"[go2_p8] Running 200 Hz trial '{tname}' cmd={cmd} ...", flush=True)
+
+            if ttype == "sudden_stop":
+                total_dur = float(trial["cruise_s"]) + float(trial["stop_s"])
+                raw = _run_trial(
+                    trial_name=tname,
+                    tag_prefix="200hz",
+                    physics_hz=primary_hz,
+                    cadence=primary_cadence,
+                    cmd=cmd,
+                    duration_s=total_dur,
+                    start_pos=spawn_pos,
+                    switch_to_zero_at_s=float(trial["cruise_s"]),
+                )
+                metrics = compute_sudden_stop_metrics(
+                    samples=raw["samples"],
+                    cmd=cmd,
+                    cruise_s=float(trial["cruise_s"]),
+                    steady_after_s=float(trial["steady_after_s"]),
+                    stop_vel_thresh_mps=float(trial["stop_vel_thresh_mps"]),
+                    stop_sustain_s=float(trial["stop_sustain_s"]),
+                    min_base_z_m=float(walk_gate["min_base_z_m"]),
+                    max_tilt_deg=float(walk_gate["max_tilt_deg"]),
+                )
+            else:
+                raw = _run_trial(
+                    trial_name=tname,
+                    tag_prefix="200hz",
+                    physics_hz=primary_hz,
+                    cadence=primary_cadence,
+                    cmd=cmd,
+                    duration_s=float(trial["duration_s"]),
+                    start_pos=spawn_pos,
+                )
+                metrics = compute_steady_metrics(
+                    samples=raw["samples"],
+                    cmd=cmd,
+                    steady_after_s=float(trial["steady_after_s"]),
+                    min_base_z_m=float(walk_gate["min_base_z_m"]),
+                    max_tilt_deg=float(walk_gate["max_tilt_deg"]),
+                )
+
+            metrics["physics_hz"] = raw["physics_hz"]
+            metrics["cadence"] = raw["cadence"]
+            metrics["policy_calls"] = raw["policy_calls"]
+            metrics["n_rendered_frames"] = raw["n_rendered_frames"]
+            metrics["render_times_s"] = raw["render_times_s"]
+            metrics["contacts"] = raw["contacts"]
+            result["trials_200hz"][tname] = metrics
+
+            print(
+                f"[go2_p8] 200Hz {tname}: vx={metrics['vx_body_mps']['mean']:.3f} "
+                f"vy={metrics['vy_body_mps']['mean']:.3f} wz={metrics['wz_body_radps']['mean']:.3f} "
+                f"z={metrics['base_height_m']['mean']:.3f} fell={metrics['fell']}",
+                flush=True,
+            )
+
+            # Check walk gate on the first forward command
+            if trial.get("gate_walk", False):
+                vx_mean = metrics["vx_body_mps"]["mean"] or 0.0
+                net_dx = metrics["net_dx_steady_m"]
+                vx_cmd = float(cmd[0])
+                reasons = []
+                if metrics["fell"]:
+                    reasons.append(f"fell({metrics['fall_reason']})")
+                if vx_cmd > 0 and vx_mean < float(walk_gate["min_forward_speed_ratio"]) * vx_cmd:
+                    reasons.append(f"vx_mean={vx_mean:.3f} < {walk_gate['min_forward_speed_ratio']}*{vx_cmd}")
+                if vx_cmd > 0 and net_dx < float(walk_gate["min_forward_displacement_m"]):
+                    reasons.append(f"net_dx={net_dx:.3f} < {walk_gate['min_forward_displacement_m']}")
+                if reasons:
+                    policy_walks = False
+                    result["policy_walks"] = False
+                    result["stopped_early_reason"] = "; ".join(reasons)
+                    print(
+                        f"[go2_p8] WALK GATE FAILED on {tname}: {result['stopped_early_reason']}. "
+                        "Stopping P8 as instructed.",
+                        flush=True,
+                    )
+                    break
+
+        if policy_walks:
+            result["policy_walks"] = True
+
+            # 2. Run 240 Hz comparison on straight_0p5 and sudden_stop_0p8
+            comp_cfg = cfg["timing"]["comparison_240hz"]
+            hz_240 = int(comp_cfg["physics_hz"])
+            cad_240 = comp_cfg["render_cadence"]
+            trials_by_name = {t["name"]: t for t in cfg["commands"]["trials_200hz"]}
+
+            for tname in cfg["commands"]["trials_240hz"]:
+                trial = trials_by_name[tname]
+                ttype = trial["type"]
+                cmd = trial["cmd"]
+                print(f"[go2_p8] Running 240 Hz comparison '{tname}' cmd={cmd} ...", flush=True)
+                if ttype == "sudden_stop":
+                    total_dur = float(trial["cruise_s"]) + float(trial["stop_s"])
+                    raw = _run_trial(
+                        trial_name=tname,
+                        tag_prefix="240hz",
+                        physics_hz=hz_240,
+                        cadence=cad_240,
+                        cmd=cmd,
+                        duration_s=total_dur,
+                        start_pos=spawn_pos,
+                        switch_to_zero_at_s=float(trial["cruise_s"]),
+                    )
+                    metrics = compute_sudden_stop_metrics(
+                        samples=raw["samples"],
+                        cmd=cmd,
+                        cruise_s=float(trial["cruise_s"]),
+                        steady_after_s=float(trial["steady_after_s"]),
+                        stop_vel_thresh_mps=float(trial["stop_vel_thresh_mps"]),
+                        stop_sustain_s=float(trial["stop_sustain_s"]),
+                        min_base_z_m=float(walk_gate["min_base_z_m"]),
+                        max_tilt_deg=float(walk_gate["max_tilt_deg"]),
+                    )
+                else:
+                    raw = _run_trial(
+                        trial_name=tname,
+                        tag_prefix="240hz",
+                        physics_hz=hz_240,
+                        cadence=cad_240,
+                        cmd=cmd,
+                        duration_s=float(trial["duration_s"]),
+                        start_pos=spawn_pos,
+                    )
+                    metrics = compute_steady_metrics(
+                        samples=raw["samples"],
+                        cmd=cmd,
+                        steady_after_s=float(trial["steady_after_s"]),
+                        min_base_z_m=float(walk_gate["min_base_z_m"]),
+                        max_tilt_deg=float(walk_gate["max_tilt_deg"]),
+                    )
+                metrics["physics_hz"] = raw["physics_hz"]
+                metrics["cadence"] = raw["cadence"]
+                metrics["policy_calls"] = raw["policy_calls"]
+                metrics["n_rendered_frames"] = raw["n_rendered_frames"]
+                metrics["render_times_s"] = raw["render_times_s"]
+                metrics["contacts"] = raw["contacts"]
+                result["trials_240hz"][tname] = metrics
+
+            result["comparison_200_vs_240"] = compare_200_vs_240(
+                result["trials_200hz"],
+                result["trials_240hz"],
+                threshold_pct=float(comp_cfg["equivalence_threshold_pct"]),
+            )
+            print(
+                f"[go2_p8] 200 vs 240 Hz equivalent (<5%): "
+                f"{result['comparison_200_vs_240']['equivalent']} "
+                f"(max_rel_diff={result['comparison_200_vs_240']['max_rel_diff_pct']})",
+                flush=True,
+            )
+
+            # 3. Wall contact trial at 0.3 m/s (200 Hz)
+            wc = cfg["commands"]["wall_contact"]
+            print(
+                f"[go2_p8] Running wall-contact trial '{wc['name']}' from {wc['start_pos']} "
+                f"toward wall at x={cfg['stage']['wall']['x_m']} m ...",
+                flush=True,
+            )
+            raw_wc = _run_trial(
+                trial_name=wc["name"],
+                tag_prefix="200hz",
+                physics_hz=primary_hz,
+                cadence=primary_cadence,
+                cmd=wc["cmd"],
+                duration_s=float(wc["max_duration_s"]),
+                start_pos=wc["start_pos"],
+                stop_after_wall_contact_s=float(wc["post_contact_s"]),
+            )
+            wc_samples = raw_wc["samples"]
+            result["wall_contact"] = {
+                "start_pos": wc["start_pos"],
+                "wall_x_m": float(cfg["stage"]["wall"]["x_m"]),
+                "cmd": wc["cmd"],
+                "final_base_pos": wc_samples[-1]["base_pos"] if wc_samples else None,
+                "n_rendered_frames": raw_wc["n_rendered_frames"],
+                "render_times_s": raw_wc["render_times_s"],
+                "first_contact_time_s": raw_wc["contacts"]["first_wall_contact_s"],
+                "wall_contact_pairs": raw_wc["contacts"]["wall_contact_pairs"],
+                "wall_events_sample": raw_wc["contacts"]["wall_events_sample"],
+                "foot_floor_events_filtered": raw_wc["contacts"]["foot_floor_events_filtered"],
+                "body_floor_events": raw_wc["contacts"]["body_floor_events"],
+                "raw_headers_seen": raw_wc["contacts"]["raw_headers_seen"],
+                "wall_contact_detected": raw_wc["contacts"]["first_wall_contact_s"] is not None,
+            }
+            print(
+                f"[go2_p8] Wall contact detected={result['wall_contact']['wall_contact_detected']} "
+                f"first_t={result['wall_contact']['first_contact_time_s']} "
+                f"pairs={list(result['wall_contact']['wall_contact_pairs'].keys())} "
+                f"filtered_floor={result['wall_contact']['foot_floor_events_filtered']}",
+                flush=True,
+            )
+
+        contact_sub = None  # release subscription before close
+        result["finished_unix_s"] = time.time()
+        out_json = os.path.join(args.out, "go2_p8.json")
+        with open(out_json, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2)
+        print(f"[go2_p8] wrote {out_json}", flush=True)
+        print("[go2_p8] P8_DONE", flush=True)
+        return 0
+    except Exception as exc:
+        result["error"] = repr(exc)
+        result["traceback"] = traceback.format_exc()
+        result["finished_unix_s"] = time.time()
+        out_json = os.path.join(args.out, "go2_p8.json")
+        with open(out_json, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, indent=2)
+        print(f"[go2_p8] ERROR: {exc}", flush=True)
+        traceback.print_exc()
+        return 1
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

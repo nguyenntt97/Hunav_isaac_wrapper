@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Step 0 Part B pre-check: inspect Isaac Sim 6.2 shipped Go2 policy and USD assets.
+
+Run on the Isaac Sim host:
+    source ~/isaacsim-env/bin/activate
+    OMNI_KIT_ACCEPT_EULA=YES python fb2_isaac/scripts/probe_step0/go2_inspect.py \
+        --out ~/output/isaac_step0_probe/b
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import sys
+import traceback
+from typing import Any, Dict
+
+from isaacsim import SimulationApp
+
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Inspect Isaac Sim 6.2 Go2 policy and assets.")
+    p.add_argument(
+        "--out",
+        default=os.path.expanduser("~/output/isaac_step0_probe/b"),
+        help="Output directory for go2_inspect.json",
+    )
+    return p.parse_args()
+
+
+def _check_url(url: str) -> Dict[str, Any]:
+    import omni.client
+
+    res, entry = omni.client.stat(url)
+    ok = res == omni.client.Result.OK
+    return {
+        "url": url,
+        "resolved": bool(ok),
+        "result": str(res),
+        "size_bytes": int(entry.size) if ok and entry is not None else None,
+    }
+
+
+def main() -> int:
+    args = _parse_args()
+    os.makedirs(args.out, exist_ok=True)
+
+    app = SimulationApp({"headless": True, "multi_gpu": False, "active_gpu": 0})
+    info: Dict[str, Any] = {
+        "argv": sys.argv,
+        "python_version": sys.version,
+        "isaac_version": None,
+        "assets_root": None,
+        "asset_checks": {},
+        "policy_extension": {},
+        "policy_class": {},
+        "physx_contact_api": {},
+    }
+
+    try:
+        try:
+            from isaacsim.core.version import get_version
+
+            info["isaac_version"] = list(get_version())
+        except Exception as exc:
+            info["isaac_version_error"] = repr(exc)
+
+        try:
+            from isaacsim.storage.native import get_assets_root_path
+
+            root = get_assets_root_path()
+            info["assets_root"] = root
+            if root:
+                for key, rel in [
+                    ("isaaclab_go2", "Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd"),
+                    ("robots_go2", "Isaac/Robots/Unitree/Go2/go2.usd"),
+                ]:
+                    info["asset_checks"][key] = _check_url(f"{root.rstrip('/')}/{rel}")
+        except Exception as exc:
+            info["assets_root_error"] = repr(exc)
+
+        # Discover extension metadata for isaacsim.robot.policy.examples
+        try:
+            import omni.kit.app
+
+            ext_mgr = omni.kit.app.get_app().get_extension_manager()
+            policy_exts = []
+            for ext in ext_mgr.get_extensions():
+                ext_id = ext.get("id", "")
+                if "policy" in ext_id.lower() or "go2" in ext_id.lower():
+                    policy_exts.append(
+                        {
+                            "id": ext_id,
+                            "name": ext.get("name"),
+                            "version": ext.get("version"),
+                            "enabled": ext_mgr.is_extension_enabled(ext_id),
+                            "path": ext.get("path"),
+                        }
+                    )
+            info["policy_extension"]["matching_extensions"] = policy_exts
+            # Ensure isaacsim.robot.policy.examples is enabled before import
+            if not ext_mgr.is_extension_enabled("isaacsim.robot.policy.examples"):
+                ext_mgr.set_extension_enabled_immediate("isaacsim.robot.policy.examples", True)
+                info["policy_extension"]["enabled_on_demand"] = True
+        except Exception as exc:
+            info["policy_extension"]["error"] = repr(exc)
+
+        # Inspect shipped Go2 policy class
+        try:
+            import isaacsim.robot.policy.examples.robots as policy_robots
+
+            exported = [
+                name
+                for name in dir(policy_robots)
+                if "go2" in name.lower() or "policy" in name.lower()
+            ]
+            info["policy_class"]["module"] = policy_robots.__name__
+            info["policy_class"]["exported_names"] = exported
+
+            cls = getattr(policy_robots, "Go2FlatTerrainPolicy", None)
+            if cls is not None:
+                src_file = inspect.getsourcefile(cls)
+                sig = str(inspect.signature(cls.__init__))
+                src_lines = inspect.getsource(cls).splitlines()
+                # Extract lines mentioning usd_path, policy_path, env_config, asset, Go2
+                interesting = [
+                    ln
+                    for ln in src_lines
+                    if any(
+                        tok in ln.lower()
+                        for tok in ("usd", "policy", "env", "asset", "go2", "decimation", "newton", "physx")
+                    )
+                ]
+                info["policy_class"].update(
+                    {
+                        "class_name": f"{cls.__module__}.{cls.__qualname__}",
+                        "source_file": src_file,
+                        "init_signature": sig,
+                        "relevant_source_lines": interesting[:80],
+                    }
+                )
+        except Exception:
+            info["policy_class"]["error"] = traceback.format_exc()
+
+        # Check PhysX contact report interface availability
+        try:
+            import omni.physx
+            from pxr import PhysxSchema
+
+            sim_iface = omni.physx.get_physx_simulation_interface()
+            info["physx_contact_api"] = {
+                "has_subscribe_contact_report_events": hasattr(
+                    sim_iface, "subscribe_contact_report_events"
+                ),
+                "has_get_contact_report": hasattr(sim_iface, "get_contact_report"),
+                "has_PhysxContactReportAPI": hasattr(PhysxSchema, "PhysxContactReportAPI"),
+            }
+        except Exception as exc:
+            info["physx_contact_api"]["error"] = repr(exc)
+
+        out_path = os.path.join(args.out, "go2_inspect.json")
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, indent=2)
+
+        print(f"[go2_inspect] wrote {out_path}", flush=True)
+        print(f"[go2_inspect] isaac_version={info['isaac_version']}", flush=True)
+        print(f"[go2_inspect] assets_root={info['assets_root']}", flush=True)
+        for k, v in info["asset_checks"].items():
+            print(f"[go2_inspect] asset[{k}]: resolved={v['resolved']} ({v['result']})", flush=True)
+        print(
+            f"[go2_inspect] policy_class={info['policy_class'].get('class_name')} "
+            f"sig={info['policy_class'].get('init_signature')}",
+            flush=True,
+        )
+        print(f"[go2_inspect] physx_contact_api={info['physx_contact_api']}", flush=True)
+        print("[go2_inspect] DONE", flush=True)
+        return 0
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
