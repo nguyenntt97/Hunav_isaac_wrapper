@@ -1,0 +1,123 @@
+# Step 0 Part A probe configuration (characters + camera: P1, P4, P7, P2, P3, P6)
+# Generic Isaac Sim 6.2 + Follow-Bench 2.0 integration contract (DESIGN.md).
+
+sim:
+  headless: true
+  multi_gpu: false
+  active_gpu: 0
+  render_hz: 30
+  crowd_hz: 10  # command every 3rd rendered frame
+
+stage:
+  floor_min_xy: [-15.0, -15.0]
+  floor_max_xy: [15.0, 15.0]
+  floor_z: 0.0
+  floor_cell_m: 2.0
+  wall:
+    # Straight Mesh wall parallel to +X, well clear of nominal paths
+    # so zero wall penetrations are expected for clean tracking.
+    x_min: -12.0
+    x_max: 12.0
+    y_min: 4.5
+    y_max: 4.75
+    z_min: 0.0
+    z_max: 3.5
+
+camera:
+  width: 640
+  height: 480
+  fx: 608.4176
+  fy: 608.2731
+  cx: 324.5126
+  cy: 250.7906
+  horizontal_aperture_mm: 20.955
+  clip_near_m: 0.05
+  clip_far_m: 100.0
+  mount_x_m: 0.23
+  mount_y_m: 0.0
+  height_above_floor_m: 0.43
+  pitch_up_deg: 9.67
+  roll_deg: 0.0
+
+assets:
+  go2_isaaclab: "Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd"
+  go2_legacy: "Isaac/Robots/Unitree/Go2/go2.usd"
+  environments:
+    - "Isaac/Environments/Office/"
+    - "Isaac/Environments/Hospital/"
+    - "Isaac/Environments/Simple_Warehouse/"
+  characters_dir: "Isaac/People/Characters/"
+  motion_library: "Isaac/People/MotionLibrary/HumanMotionLibrary.usd"
+  default_character: "F_Business_02"
+  fallback_characters:
+    - "F_Business_02"
+    - "M_Business_01"
+    - "F_Medical_01"
+    - "M_Medical_01"
+    - "female_adult_police_01_new"
+    - "male_adult_construction_01_new"
+
+# Navmesh bake settings in CENTIMETRES (matches omni.anim.navigation.core units).
+navmesh:
+  agentMaxFloorSlope: 20.0
+  agentMaxRadius: 50.0
+  agentMaxStepHeight: 25.0
+  agentMinHeight: 200.0
+  agentMinIslandRadius: 500.0
+  agentMinRadius: 20.0
+  agentSamplingDistance: 20.0
+  excludeRigidBodies: true
+  volume_padding_xy_m: 2.0
+  volume_height_m: 6.0
+
+p4:
+  box_size_m: 0.20
+  box_center_world: [2.0, 0.3, 0.5]
+  intrinsics_max_px_err: 0.10
+  backproj_max_m: 0.01
+  tilt_tol_deg: 0.05
+
+p2:
+  taus_s: [0.3, 0.5, 0.8]
+  straight_speeds_mps: [0.5, 1.0, 1.5]
+  straight_duration_s: 6.0
+  turn90_speed_mps: 1.0
+  turn90_leg1_s: 3.0
+  turn90_leg2_s: 3.0
+  stopgo_speed_mps: 1.0
+  stopgo_walk1_s: 3.0
+  stopgo_stop_s: 2.0
+  stopgo_walk2_s: 3.0
+  turn180_duration_s: 4.0
+  person_radius_m: 0.30
+  gates:
+    g1_knee_range_min_deg: 35.0
+    b_timebox_knee_min_deg: 10.0
+    g2_stance_median_max_mps: 0.15
+    g2_stance_hard_fail_mps: 0.30
+    g2_stance_floor_thresh_m: 0.05
+    g3_xy_mean_max_m: 0.30
+    g3_xy_max_max_m: 0.50
+    g3_wall_penetrations_max: 0
+    g4_speed_1p0_tol_frac: 0.25
+    g4_stop_speed_max_mps: 0.10
+    g4_stop_settle_max_s: 1.0
+
+p3:
+  walk_duration_s: 3.0
+  walk_speed_mps: 1.0
+  start_xy: [2.5, -1.2]
+  end_xy: [2.5, 1.2]
+
+p6:
+  character_dist_m: 2.5
+  apose_duration_s: 30.0
+  apose_target_arm_deg: 38.0
+  apose_min_arm_deg: 30.0
+  apose_max_arm_deg: 45.0
+  circle_center_dist_m: 2.6
+  circle_radius_m: 0.9
+  circle_speed_mps: 0.6
+  circle_duration_s: 20.0
+  border_margin_px: 2
+  sample_frame_count: 8
