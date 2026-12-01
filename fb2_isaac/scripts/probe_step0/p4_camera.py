@@ -67,13 +67,18 @@ def main() -> int:
         go2_prim.GetReferences().AddReference(go2_url)
         common.wait_stage_loaded(app, min_updates=20, max_updates=1200)
 
-        # Seat Go2 feet on z = 0 using its world bounding box
+        # Position static Go2 at nominal standing base height (0.34 m above floor;
+        # note: go2.usd has xformOp:orient so set xformOp:translate directly rather than XformCommonAPI).
         bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
         go2_rng = bbox_cache.ComputeWorldBound(go2_prim).ComputeAlignedRange()
-        go2_min_z = float(go2_rng.GetMin()[2]) if not go2_rng.IsEmpty() else 0.0
-        go2_max_z = float(go2_rng.GetMax()[2]) if not go2_rng.IsEmpty() else 0.40
-        z_shift = -go2_min_z
-        UsdGeom.XformCommonAPI(go2_prim).SetTranslate(Gf.Vec3d(0.0, 0.0, z_shift))
+        go2_min_z = float(go2_rng.GetMin()[2]) if not go2_rng.IsEmpty() else -0.45
+        go2_max_z = float(go2_rng.GetMax()[2]) if not go2_rng.IsEmpty() else 0.09
+        standing_base_z = 0.34
+        t_attr = go2_prim.GetAttribute("xformOp:translate")
+        if t_attr and t_attr.IsValid():
+            t_attr.Set(Gf.Vec3d(0.0, 0.0, standing_base_z))
+        else:
+            UsdGeom.Xformable(go2_prim).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, standing_base_z))
         for _ in range(5):
             app.update()
 
@@ -82,7 +87,7 @@ def main() -> int:
         base_pos = base_xf.ExtractTranslation()
         log(
             f"Go2 loaded ({go2_url}), raw_z=[{go2_min_z:.4f}, {go2_max_z:.4f}], "
-            f"shifted by {z_shift:.4f} m, base={base_prim.GetPath()} at "
+            f"standing_base_z={standing_base_z:.4f} m, base={base_prim.GetPath()} at "
             f"({base_pos[0]:.4f}, {base_pos[1]:.4f}, {base_pos[2]:.4f})"
         )
         common.add_semantic_label(go2_prim, "go2")
@@ -193,7 +198,9 @@ def main() -> int:
         else:
             log("WARNING: camera_params did not return cameraProjection")
 
-        # 3. Depth checks (folded from render_test.py)
+        # 3. Depth checks (folded from render_test.py; with +9.67 deg pitch up on an open sky stage,
+        # ~30% of pixels see floor/box while sky is inf)
+        bot_d = float(dep[H - 5, W // 2])
         depth_stats = {
             "shape": list(dep.shape),
             "valid_fraction": float(valid.mean()),
@@ -201,8 +208,8 @@ def main() -> int:
             "median_m": float(np.median(dep[valid])) if valid.any() else None,
             "max_m": float(dep[valid].max()) if valid.any() else None,
             "center_pixel_m": float(dep[H // 2, W // 2]),
-            "bottom_center_floor_m": float(dep[H - 5, W // 2]),
-            "valid_pass": bool(valid.mean() > 0.5),
+            "bottom_center_floor_m": bot_d,
+            "valid_pass": bool(valid.mean() > 0.20 and math.isfinite(bot_d) and 0.5 < bot_d < 10.0),
         }
         log(
             f"Depth valid={depth_stats['valid_fraction']*100:.1f}%, "

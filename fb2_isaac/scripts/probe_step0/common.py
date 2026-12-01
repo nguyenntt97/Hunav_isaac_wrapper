@@ -112,6 +112,18 @@ def default_config_path() -> Path:
     return Path(__file__).resolve().parents[2] / "configs" / "probe_step0_a.yaml"
 
 
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    return str(obj)
+
+
 def write_probe_json(
     out_path: str | Path,
     probe_name: str,
@@ -130,7 +142,7 @@ def write_probe_json(
     }
     record.update(payload)
     with open(p, "w", encoding="utf-8") as f:
-        json.dump(record, f, indent=2, sort_keys=False)
+        json.dump(record, f, indent=2, sort_keys=False, default=_json_default)
     return p
 
 
