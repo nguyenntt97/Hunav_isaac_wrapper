@@ -36,7 +36,9 @@ def _compute_arm_torso_angles_deg(joint_names: List[str], pts: np.ndarray) -> Tu
         return pts[idx[jn]] if (jn and jn in idx) else None
 
     pelvis = _get("pelvis")
-    neck = _get("neck") or _get("spine3")
+    neck = _get("neck")
+    if neck is None:
+        neck = _get("spine3")
     l_sh, l_el = _get("left_shoulder"), _get("left_elbow")
     r_sh, r_el = _get("right_shoulder"), _get("right_elbow")
     if pelvis is None or neck is None:
@@ -222,7 +224,7 @@ def _run_option_i_apose(
     rp = rep.create.render_product(cam_path, (W, H))
     ann_rgb = rep.AnnotatorRegistry.get_annotator("rgb")
     ann_seg = rep.AnnotatorRegistry.get_annotator(
-        "instance_segmentation", init_params={"colorize": False}
+        "semantic_segmentation", init_params={"colorize": False}
     )
     ann_rgb.attach(rp)
     ann_seg.attach(rp)
@@ -335,7 +337,7 @@ def _run_option_ii_circle(
     rp = rep.create.render_product(cam_path, (W, H))
     ann_rgb = rep.AnnotatorRegistry.get_annotator("rgb")
     ann_seg = rep.AnnotatorRegistry.get_annotator(
-        "instance_segmentation", init_params={"colorize": False}
+        "semantic_segmentation", init_params={"colorize": False}
     )
     ann_rgb.attach(rp)
     ann_seg.attach(rp)

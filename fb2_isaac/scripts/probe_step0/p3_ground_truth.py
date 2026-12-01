@@ -110,7 +110,7 @@ def main() -> int:
 
         c_prim = stage.DefinePrim("/World/WalkerP3", "Xform")
         c_prim.GetPayloads().AddPayload(char_url)
-        common.add_semantic_label(c_prim, "character")
+        common.add_semantic_label(c_prim, "person_0")
         common.wait_stage_loaded(app, min_updates=20, max_updates=1200)
 
         skelroot, skeleton = common.find_skelroot_and_skeleton(c_prim)
@@ -142,11 +142,15 @@ def main() -> int:
 
         rp = rep.create.render_product(cam_path, (W, H))
         ann_rgb = rep.AnnotatorRegistry.get_annotator("rgb")
-        ann_seg = rep.AnnotatorRegistry.get_annotator(
+        ann_iseg = rep.AnnotatorRegistry.get_annotator(
             "instance_segmentation", init_params={"colorize": False}
         )
+        ann_sem = rep.AnnotatorRegistry.get_annotator(
+            "semantic_segmentation", init_params={"colorize": False}
+        )
         ann_rgb.attach(rp)
-        ann_seg.attach(rp)
+        ann_iseg.attach(rp)
+        ann_sem.attach(rp)
 
         timeline = omni.timeline.get_timeline_interface()
         timeline.play()
@@ -210,9 +214,16 @@ def main() -> int:
                 joint_groups = [common.classify_joint_group(jn) for jn in joint_names]
 
             rgb = np.asarray(ann_rgb.get_data())[..., :3].astype(np.uint8)
-            seg_img, id_map = common.parse_instance_segmentation(ann_seg.get_data())
-            char_ids = [k for k, v in id_map.items() if "WalkerP3" in v or "character" in v.lower()]
-            char_mask = np.isin(seg_img, char_ids) if char_ids else np.zeros((H, W), dtype=bool)
+            iseg_img, iseg_map = common.parse_instance_segmentation(ann_iseg.get_data())
+            sem_img, sem_map = common.parse_instance_segmentation(ann_sem.get_data())
+
+            sem_ids = [k for k, v in sem_map.items() if "person_0" in v.lower() or "walkerp3" in v.lower()]
+            iseg_ids = [k for k, v in iseg_map.items() if "walkerp3" in v.lower() or "person_0" in v.lower()]
+            sem_mask = np.isin(sem_img, sem_ids) if sem_ids else np.zeros((H, W), dtype=bool)
+            iseg_mask = np.isin(iseg_img, iseg_ids) if iseg_ids else np.zeros((H, W), dtype=bool)
+            # Use per-person semantic_segmentation mask (updates dynamically with Fabric-driven characters;
+            # instance_segmentation is also logged below to record its Fabric-update behaviour on 6.2).
+            char_mask = sem_mask if sem_mask.any() else iseg_mask
 
             uv, z = common.project_points_cv(jpts, K, R_w_cv, t_w)
             in_fr = (z > 0.05) & (uv[:, 0] >= 0) & (uv[:, 0] < W - 0.5) & (uv[:, 1] >= 0) & (uv[:, 1] < H - 0.5)
@@ -241,7 +252,8 @@ def main() -> int:
                     "t_s": float(fidx / float(fps)),
                     "root_xyz": [float(wt2[0]), float(wt2[1]), float(wt2[2])],
                     "root_quat_xyzw": [float(wr2[0]), float(wr2[1]), float(wr2[2]), float(wr2[3])],
-                    "mask_pixels": int(char_mask.sum()),
+                    "mask_pixels_semantic": int(sem_mask.sum()),
+                    "mask_pixels_instance": int(iseg_mask.sum()),
                     "in_frame_joints": int(in_fr.sum()),
                     "in_mask_joints": int(in_mk.sum()),
                 }
