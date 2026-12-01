@@ -360,6 +360,20 @@ def _is_body_link(prim_path: str) -> bool:
     return name in ("base", "trunk", "head_upper", "head_lower")
 
 
+def _collect_robot_rigid_body_paths(stage: Any, root_path: str) -> List[str]:
+    """Return all descendant prim paths under ``root_path`` with RigidBodyAPI."""
+    from pxr import Usd, UsdPhysics
+
+    root = stage.GetPrimAtPath(root_path)
+    if not root or not root.IsValid():
+        return []
+    return [
+        str(p.GetPath())
+        for p in Usd.PrimRange(root)
+        if p.HasAPI(UsdPhysics.RigidBodyAPI)
+    ]
+
+
 def _compute_heading_metrics(
     samples: List[Dict[str, Any]],
     steady_after_s: float,
@@ -680,8 +694,11 @@ def main() -> int:
         )
         robot.spawn(stage=stage)
 
+        rb_paths = _collect_robot_rigid_body_paths(stage, robot_cfg["prim_path"])
+        if not rb_paths:
+            raise RuntimeError(f"No RigidBodyAPI prims found under {robot_cfg['prim_path']}")
         rp_contacts = RigidPrim(
-            f"{robot_cfg['prim_path']}/.*",
+            rb_paths,
             track_contact_forces=True,
             contact_filter_prim_paths_expr=[wall_path, floor_path],
         )
