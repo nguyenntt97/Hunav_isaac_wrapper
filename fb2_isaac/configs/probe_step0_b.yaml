@@ -68,7 +68,8 @@ timing:
     equivalence_threshold_pct: 5.0
 
 walk_gate:
-  min_base_z_m: 0.16
+  min_base_z_m: 0.08
+  nominal_base_z_warn_m: 0.25
   max_tilt_deg: 60.0
   min_forward_speed_ratio: 0.25
   min_forward_displacement_m: 0.20
