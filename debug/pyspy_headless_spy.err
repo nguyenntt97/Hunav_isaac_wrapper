@@ -1,0 +1,6 @@
+loop started after 48s
+py-spy on 2578234
+py-spy> Sampling process 25 times a second for 60 seconds. Press Control-C to exit.
+
+py-spy> Wrote raw flamegraph data to 'debug/pyspy_headless_spy.txt'. Samples: 1299 Errors: 1
+py-spy> You can use the flamegraph.pl script from https://github.com/brendangregg/flamegraph to generate a SVG

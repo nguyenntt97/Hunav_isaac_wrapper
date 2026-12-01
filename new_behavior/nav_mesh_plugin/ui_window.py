@@ -386,6 +386,7 @@ class NavmeshWindow:
                 manager.load_scenario(scenario_paths.scenario_path(name))
                 self.load_btn.style = s_done
                 validate_scenario()
+                refresh_paths()
             except Exception as exc:
                 print(f"[NavMesh UI] Load failed: {exc}")
 
@@ -412,6 +413,7 @@ class NavmeshWindow:
                 )
                 self.generate_btn.style = s_done
                 validate_scenario()
+                refresh_paths()
             except Exception as exc:
                 print(f"[NavMesh UI] Generate failed: {exc}")
 
@@ -420,12 +422,14 @@ class NavmeshWindow:
             report(manager.sync_from_stage())
             report(manager.snap_all())
             validate_scenario()
+            refresh_paths()
 
         def scatter_spawns():
             manager = self._ensure_scenario_manager()
             report(manager.sync_from_stage())
             report(manager.scatter_spawns(min_separation=2.0))
             validate_scenario()
+            refresh_paths()
 
         def validate_scenario():
             manager = self._ensure_scenario_manager()
@@ -464,7 +468,32 @@ class NavmeshWindow:
         def clear_pins():
             manager = self._ensure_scenario_manager()
             removed = manager.clear()
+            if manager.clear_paths():
+                removed.append("/World/HuNavPaths")
+            set_paths_shown(False)
             print(f"[NavMesh UI] Cleared pins: {removed or 'nothing on stage'}")
+
+        def set_paths_shown(shown):
+            self.paths_shown = shown
+            self.paths_btn.text = "Hide Agent Paths" if shown else "Show Agent Paths"
+            self.paths_btn.style = s_done if shown else s_yellow
+
+        def refresh_paths():
+            """Redraw the routes if they are on, so they follow the pins."""
+            if getattr(self, "paths_shown", False):
+                report(self._ensure_scenario_manager().draw_paths())
+
+        def toggle_paths():
+            manager = self._ensure_scenario_manager()
+            if getattr(self, "paths_shown", False):
+                manager.clear_paths()
+                set_paths_shown(False)
+                return
+            if manager.spec is None:
+                print("[NavMesh UI] Nothing loaded yet; generate or load a scenario first.")
+                return
+            report(manager.draw_paths())
+            set_paths_shown(True)
 
         title = "Agent Spawns & Goals"
         if self.read_only:
@@ -528,7 +557,9 @@ class NavmeshWindow:
                         )
                     with ui.HStack(height=24, spacing=4):
                         self.validate_btn = ui.Button(
-                            "Validate", clicked_fn=validate_scenario, style=s_yellow
+                            "Validate",
+                            clicked_fn=lambda: (validate_scenario(), refresh_paths()),
+                            style=s_yellow,
                         )
                         self.export_btn = ui.Button(
                             "Export YAML + BTs",
@@ -539,6 +570,16 @@ class NavmeshWindow:
                     with ui.HStack(height=24, spacing=4):
                         self.clearpins_btn = ui.Button(
                             "Clear Pins", clicked_fn=clear_pins, style=s_yellow
+                        )
+                        self.paths_btn = ui.Button(
+                            "Show Agent Paths",
+                            clicked_fn=toggle_paths,
+                            style=s_yellow,
+                            tooltip=(
+                                "Draw each agent's navmesh route: spawn -> goal ring "
+                                "(and back to its first goal when cyclic). Drag pins, "
+                                "then Snap or Validate to redraw."
+                            ),
                         )
 
     def destroy(self):

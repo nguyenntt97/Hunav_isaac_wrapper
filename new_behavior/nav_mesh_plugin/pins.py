@@ -15,12 +15,15 @@ have no rigid bodies.
 
 from __future__ import annotations
 
+import colorsys
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from pxr import Gf, Sdf, Usd, UsdGeom
 import omni.usd
+
+from . import usd_utils
 
 try:
     import NavSchema
@@ -29,6 +32,7 @@ except ImportError:  # pragma: no cover - only absent outside Isaac Sim
 
 SPAWN_SCOPE = "/World/HuNavSpawns"
 GOAL_SCOPE = "/World/HuNavGoals"
+PATH_SCOPE = "/World/HuNavPaths"
 
 SPAWN_COLOR = (0.15, 0.85, 0.35)
 SPAWN_ARROW_COLOR = (0.95, 0.95, 0.20)
@@ -38,6 +42,9 @@ _BODY_HEIGHT = 1.8
 _BODY_RADIUS = 0.35
 _GOAL_RADIUS = 0.45
 _GOAL_HEIGHT = 0.25
+_PATH_WIDTH = 0.08
+# Lift paths clear of the navmesh overlay so they do not z-fight with it.
+_PATH_LIFT = 0.12
 
 
 def _stage(stage: Usd.Stage = None) -> Usd.Stage:
@@ -284,3 +291,51 @@ def set_pins_visible(visible: bool, stage: Usd.Stage = None) -> None:
                 imageable.MakeVisible()
             else:
                 imageable.MakeInvisible()
+
+
+def path_color(index: int, count: int) -> Tuple[float, float, float]:
+    """A distinct hue per agent, so overlapping routes stay tellable apart."""
+    hue = (index / max(count, 1)) % 1.0
+    return colorsys.hsv_to_rgb(hue, 0.85, 1.0)
+
+
+def draw_agent_path(
+    agent_name: str,
+    legs: Sequence[Sequence[Sequence[float]]],
+    color: Tuple[float, float, float],
+    stage: Usd.Stage = None,
+) -> Optional[str]:
+    """Author one agent's route, one curve per leg, under PATH_SCOPE.
+
+    Legs stay separate curves so a leg with no navmesh path shows as a gap
+    rather than as a straight line across whatever blocks it.
+    """
+    stage = _stage(stage)
+    legs = [leg for leg in legs if len(leg) >= 2]
+    if not legs:
+        return None
+
+    scope = stage.GetPrimAtPath(PATH_SCOPE)
+    if not scope or not scope.IsValid():
+        scope = UsdGeom.Xform.Define(stage, PATH_SCOPE).GetPrim()
+    _exclude_from_bake(scope)
+
+    path = f"{PATH_SCOPE}/{agent_name}"
+    UsdGeom.Xform.Define(stage, path)
+    for index, leg in enumerate(legs):
+        lifted = np.asarray(leg, dtype=np.float32).reshape(-1, 3).copy()
+        lifted[:, 2] += _PATH_LIFT
+        usd_utils.create_curve(
+            lifted, prim_path=f"{path}/Leg_{index}", color=color, width=_PATH_WIDTH, stage=stage
+        )
+    return path
+
+
+def clear_paths(stage: Usd.Stage = None) -> bool:
+    """Remove every drawn route. Returns whether there was anything to remove."""
+    stage = _stage(stage)
+    prim = stage.GetPrimAtPath(PATH_SCOPE)
+    if prim and prim.IsValid():
+        stage.RemovePrim(PATH_SCOPE)
+        return True
+    return False

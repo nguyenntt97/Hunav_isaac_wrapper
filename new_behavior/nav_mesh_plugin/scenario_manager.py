@@ -201,6 +201,61 @@ class ScenarioManager:
     def set_visible(self, visible: bool) -> None:
         pins.set_pins_visible(visible, self.stage)
 
+    def draw_paths(self) -> List[str]:
+        """Draw each agent's route: spawn, then its goal ring, as the navmesh routes it.
+
+        Reads the pins first, so dragged spawns and goals are what gets drawn.
+        The legs match `ScenarioSpec.validate`, including the wrap back to the
+        first goal when cyclic_goals is on.
+        """
+        if self.spec is None:
+            return ["no scenario loaded"]
+        if not self.require_navmesh():
+            return ["no navmesh to route on"]
+
+        notes = self.sync_from_stage()
+        pins.clear_paths(self.stage)
+        ground = self._ground_z()
+
+        def on_mesh(x, y, z):
+            snapped = self.sampler.snap((x, y, z))
+            return tuple(snapped) if snapped is not None else (x, y, z)
+
+        agents = self.spec.sorted_agents()
+        drawn = 0
+        for index, agent in enumerate(agents):
+            pose = agent.init_pose
+            ring = [
+                on_mesh(*self.spec.global_goals[g], ground)
+                for g in agent.goals
+                if g in self.spec.global_goals
+            ]
+            if not ring:
+                notes.append(f"{agent.name}: no goals, no path")
+                continue
+
+            stops = [on_mesh(pose.x, pose.y, pose.z)] + ring
+            if agent.cyclic_goals and len(ring) > 1:
+                stops.append(ring[0])
+
+            legs = []
+            for leg, (start, end) in enumerate(zip(stops, stops[1:])):
+                points = self.adapter.find_paths([start], [end])
+                if len(points) < 2:
+                    notes.append(f"{agent.name}: leg {leg} has no navmesh path")
+                    continue
+                legs.append(points)
+
+            color = pins.path_color(index, len(agents))
+            if pins.draw_agent_path(agent.name, legs, color, stage=self.stage):
+                drawn += 1
+
+        notes.append(f"drew paths for {drawn}/{len(agents)} agents under {pins.PATH_SCOPE}")
+        return notes
+
+    def clear_paths(self) -> bool:
+        return pins.clear_paths(self.stage)
+
     # --- reading back ---------------------------------------------------
 
     def sync_from_stage(self) -> List[str]:

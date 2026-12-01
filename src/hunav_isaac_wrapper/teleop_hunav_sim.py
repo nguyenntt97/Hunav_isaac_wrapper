@@ -93,6 +93,20 @@ if LIVESTREAM:
         _ENABLE_ARGS += [f"{_LS}/publicIp={_ip}"]
 
 
+# HUNAV_NO_RATE_LIMIT=1 lifts Kit's run-loop rate limiter. The livestream
+# extension turns it on, and World then pins it to 1/RENDER_DT = 20 Hz, so a
+# frame that overruns 50 ms waits for the next tick and every livestream profile
+# reads exactly 50 or 100 ms. Measurement only: unthrottled, the simulation can
+# run faster than real time.
+NO_RATE_LIMIT = _env_flag("HUNAV_NO_RATE_LIMIT")
+_RATE_LIMIT_SETTINGS = (
+    "/app/runLoops/main/rateLimitEnabled",
+    "/app/runLoops/main/syncToPresent",
+    "/app/runLoops/present/rateLimitEnabled",
+    "/app/runLoops/rendering_0/rateLimitEnabled",
+)
+if NO_RATE_LIMIT:
+    _ENABLE_ARGS += [f"--{_key}=false" for _key in _RATE_LIMIT_SETTINGS]
 
 
 # Start Isaac Sim. HEADLESS is already plumbed through docker/docker-compose.yml.
@@ -289,6 +303,16 @@ class TeleopHuNavSim(Node):
         # so the crowd tick is decimated back to the rendering rate.
         self._hunav_decimation = max(1, int(round(RENDER_DT / physics_dt)))
         self._physics_step_count = 0
+
+        if NO_RATE_LIMIT:
+            # Again after World(): an extension enabled late can switch the
+            # limiter back on, and World only ever re-targets it, never clears it.
+            import carb.settings
+
+            _settings = carb.settings.get_settings()
+            for _key in _RATE_LIMIT_SETTINGS:
+                _settings.set_bool(_key, False)
+            print("[perf] HUNAV_NO_RATE_LIMIT=1: Kit run-loop rate limiter off", flush=True)
 
         # Off unless HUNAV_PERF=1, in which case every span below starts timing.
         self.perf = get_profiler()

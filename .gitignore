@@ -17,3 +17,8 @@ __pycache__/
 *.usd
 *.etlire
 *.etli
+# Isaac Sim / NVIDIA runtime caches (created as root by the container)
+nv_shadercache/
+shadercache/
+.cache/
+*cache/

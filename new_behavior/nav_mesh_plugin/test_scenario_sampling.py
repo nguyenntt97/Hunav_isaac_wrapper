@@ -259,6 +259,47 @@ def main():
             "pins on stage -- they were baked as obstacles"
         )
 
+    def agent_paths_follow_the_ring():
+        from nav_mesh_plugin.scenario_manager import ScenarioManager
+        from hunav_isaac_wrapper.scenario.spec import AgentSpec, Pose, ScenarioSpec
+
+        manager = ScenarioManager(adapter=adapter, stage=stage)
+        # agent1 stays on the left; agent2's ring crosses the wall to goal 3.
+        manager.spec = ScenarioSpec(
+            yaml_base_name="paths_test",
+            map="test",
+            agents=[
+                AgentSpec(id=1, name="agent1", init_pose=Pose(x=-15.0, y=0.0, z=0.0), goals=[1, 2]),
+                AgentSpec(id=2, name="agent2", init_pose=Pose(x=-15.0, y=5.0, z=0.0), goals=[1, 3],
+                          cyclic_goals=False),
+            ],
+            global_goals={1: (-10.0, 5.0), 2: (-5.0, -5.0), 3: (15.0, 0.0)},
+        )
+        manager.draw()
+        notes = manager.draw_paths()
+        print(f"        notes: {notes}", flush=True)
+
+        # spawn->1, 1->2, and the cyclic wrap 2->1.
+        legs1 = stage.GetPrimAtPath(f"{pins.PATH_SCOPE}/agent1").GetChildren()
+        assert len(legs1) == 3, [c.GetName() for c in legs1]
+        for leg in legs1:
+            pts = UsdGeom.BasisCurves(leg).GetPointsAttr().Get()
+            assert len(pts) >= 2, leg.GetPath()
+            assert all(p[0] < 0.0 for p in pts), f"{leg.GetPath()} crossed the wall"
+
+        # spawn->1 draws; 1->3 is blocked and must be a gap, not a line.
+        legs2 = stage.GetPrimAtPath(f"{pins.PATH_SCOPE}/agent2").GetChildren()
+        assert len(legs2) == 1, [c.GetName() for c in legs2]
+        assert any("agent2: leg 1 has no navmesh path" in n for n in notes), notes
+
+        assert any(
+            "NavMeshExclude" in str(x)
+            for x in stage.GetPrimAtPath(pins.PATH_SCOPE).GetAppliedSchemas()
+        ), "path scope is not excluded from the bake"
+
+        assert manager.clear_paths()
+        assert not stage.GetPrimAtPath(pins.PATH_SCOPE).IsValid()
+
     def pins_clear():
         pins.clear_pins(stage)
         assert not pins.read_spawn_pins(stage)
@@ -279,6 +320,7 @@ def main():
         ("negative headings round trip", pins_survive_negative_yaw),
         ("pins carry NavMeshExcludeAPI", pins_are_excluded_from_baking),
         ("re-baking with pins on stage keeps the area", rebaking_with_pins_does_not_lose_area),
+        ("agent paths follow the ring and gap at the wall", agent_paths_follow_the_ring),
         ("clearing removes every pin", pins_clear),
     ]:
         check(name, fn)

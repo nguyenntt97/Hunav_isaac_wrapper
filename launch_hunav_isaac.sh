@@ -206,6 +206,8 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
     echo "                                           #   The robot holds its spawn stance and does NOT walk;"
     echo "                                           #   use only to price the policy out of a frame profile"
     echo "  HUNAV_NO_DRIVE=1                         # Diagnostic: spawn agents but never give them goals"
+    echo "  HUNAV_NO_RATE_LIMIT=1                    # Measurement: lift Kit's 20 Hz frame cap (livestream sets it)"
+    echo "                                           #   so HUNAV_PERF shows real frame cost, not 50/100 ms ticks"
     echo ""
     echo "Examples:"
     echo "  $0                                      # Show interactive menu"
