@@ -34,6 +34,7 @@ import importlib.metadata
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -697,8 +698,13 @@ def main() -> int:
         rb_paths = _collect_robot_rigid_body_paths(stage, robot_cfg["prim_path"])
         if not rb_paths:
             raise RuntimeError(f"No RigidBodyAPI prims found under {robot_cfg['prim_path']}")
+        prefix = robot_cfg["prim_path"].rstrip("/") + "/"
+        rel_names = [p[len(prefix):] for p in rb_paths if p.startswith(prefix)]
+        rb_regex = f"{robot_cfg['prim_path'].rstrip('/')}/(" + "|".join(
+            re.escape(name) for name in rel_names
+        ) + ")"
         rp_contacts = RigidPrim(
-            rb_paths,
+            rb_regex,
             track_contact_forces=True,
             contact_filter_prim_paths_expr=[wall_path, floor_path],
         )
