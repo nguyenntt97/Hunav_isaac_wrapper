@@ -9,7 +9,7 @@ b. Reward terms: prints every term with weight, function and parameters, and pro
 c. Backend, robot asset, actuator and timing facts as seen by the running environment.
 
 Usage (Isaac Lab venv):
-    python fb2_isaac/training/check_task.py --headless --device cuda:0 --out <dir>
+    HEADLESS=1 python fb2_isaac/training/check_task.py --viz none --device cuda:0 --out <dir>
 """
 
 import argparse

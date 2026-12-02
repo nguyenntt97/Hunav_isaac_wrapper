@@ -2,11 +2,12 @@
 """Train ``FB2-Velocity-Flat-Go2-Yaw-v0`` with Isaac Lab's own rsl_rl training entry point.
 
 This is a thin wrapper: it registers our task and then calls the same function as ``isaaclab train``. Every extra
-argument is forwarded unchanged (``--num_envs``, ``--max_iterations``, ``--seed``, ``--headless``, ``--device`` ...).
+argument is forwarded unchanged (``--num_envs``, ``--max_iterations``, ``--seed``, ``--device`` ...).
 Logs go to ``<current directory>/logs/rsl_rl/fb2_go2_flat_yaw/<time>/``.
 
 Usage (Isaac Lab venv):
-    python fb2_isaac/training/train.py --headless --device cuda:0 --seed 42 --max_iterations 1500
+    HEADLESS=1 python fb2_isaac/training/train.py --viz none --device cuda:0 --seed 42 --max_iterations 1500
+(Isaac Lab 3.0 has no --headless flag any more: it runs headless unless ``--viz kit`` is given.)
 """
 
 import os
