@@ -13,8 +13,9 @@ Deployment pins (no task change; they make the trained robot identical to the on
   * robot USD: the Isaac Sim 6.2 ``Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd``;
   * actuators: explicit DC motor, kp 25, kd 0.5, effort 23.5, saturation 23.5, velocity 30 for all 12 joints, armature
     0, friction 0 (the 3.0 asset default uses per-joint limits), executed by Isaac Lab's explicit actuator path;
-  * ``articulation_props`` as one config instead of a list, because Isaac Sim 6.2's ``PolicyEnvConfig`` / runner needs a
-    mapping there.
+  * spawn properties (same values) as the plain ``*PropertiesCfg`` classes instead of 3.0's schema fragments: fragments
+    are exported to env.yaml as a list / with a ``func`` key, and Isaac Sim 6.2's ``RobotPolicyRunner`` (which authors
+    these blocks on the USD stage) accepts neither.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from __future__ import annotations
 from dataclasses import fields
 
 from isaaclab_physx.physics import PhysxCfg
-from isaaclab_physx.sim.schemas import PhysxArticulationCfg
+from isaaclab_physx.sim.schemas import PhysxArticulationRootPropertiesCfg, PhysxRigidBodyPropertiesCfg
 
 from isaaclab.actuators import DCMotorCfg
 from isaaclab.envs.mdp import UniformVelocityCommandCfg
@@ -83,7 +84,16 @@ class FB2Go2FlatYawEnvCfg(UnitreeGo2FlatEnvCfg):
         self.sim.render_interval = self.decimation
         # robot asset
         self.scene.robot.spawn.usd_path = GO2_USD_URL
-        self.scene.robot.spawn.articulation_props = PhysxArticulationCfg(
+        self.scene.robot.spawn.rigid_props = PhysxRigidBodyPropertiesCfg(
+            disable_gravity=False,
+            retain_accelerations=False,
+            linear_damping=0.0,
+            angular_damping=0.0,
+            max_linear_velocity=1000.0,
+            max_angular_velocity=1000.0,
+            max_depenetration_velocity=1.0,
+        )
+        self.scene.robot.spawn.articulation_props = PhysxArticulationRootPropertiesCfg(
             enabled_self_collisions=False, solver_position_iteration_count=4, solver_velocity_iteration_count=0
         )
         # actuators. The effort / velocity limits are given under the 3.0 names and under the older names: Isaac Lab

@@ -35,6 +35,16 @@ STRICT = (
     "observations",
 )
 
+#: Fields that exist only in the newer Isaac Lab schema. They are accepted ONLY with the value that reproduces the older
+#: behaviour (no observation delay, no history) or, for the renamed limits, with the value of the older field.
+NEUTRAL_NEW_FIELDS = {
+    "delay_min_lag": 0,
+    "delay_max_lag": 0,
+    "delay_hold_prob": 1.0,
+    "history_order": "term",
+}
+RENAMED_FIELDS = {"actuator_effort_limit": "effort_limit", "actuator_velocity_limit": "velocity_limit"}
+
 JOINTS = tuple(f"{leg}_{part}_joint" for part in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR"))
 
 
@@ -125,11 +135,17 @@ def main():
             continue
         a, b = ref.get(key, missing), new.get(key, missing)
         # An absent field and an explicit null mean the same thing to every consumer.
-        same = a == b or {str(a), str(b)} <= {missing, "None"}
-        rows.append({"field": key, "ref": a, "new": b, "equal": same})
-        if not same:
+        status = "equal" if a == b or {str(a), str(b)} <= {missing, "None"} else "DIFFERENT"
+        parent, _, leaf = key.rpartition(".")
+        if status == "DIFFERENT" and a == missing:
+            if leaf in NEUTRAL_NEW_FIELDS and b == NEUTRAL_NEW_FIELDS[leaf]:
+                status = "new field, neutral value"
+            elif leaf in RENAMED_FIELDS and b == ref.get(f"{parent}.{RENAMED_FIELDS[leaf]}", missing):
+                status = "renamed field, same value"
+        rows.append({"field": key, "ref": a, "new": b, "status": status})
+        if status == "DIFFERENT":
             strict_diffs.append(key)
-        print(f"{'==' if same else '!='} {key}: {a!r} | {b!r}")
+        print(f"[{status}] {key}: {a!r} | {b!r}")
 
     print("\n== A2. differing fields of the other blocks ==")
     other = []
@@ -147,10 +163,14 @@ def main():
     view_rows, view_diffs = [], []
     for key in sorted(set(fa) | set(fb)):
         a, b = fa.get(key, missing), fb.get(key, missing)
-        view_rows.append({"field": key, "ref": a, "new": b, "equal": a == b})
-        if a != b:
+        status = "equal" if a == b else "DIFFERENT"
+        # The spec of backends/robot_go2.py passes its own USD URL; env.yaml's path is only a fallback there.
+        if status == "DIFFERENT" and key == "spawn.usd_path":
+            status = "different, overridden by robot_go2.py"
+        view_rows.append({"field": key, "ref": a, "new": b, "status": status})
+        if status == "DIFFERENT":
             view_diffs.append(key)
-        print(f"{'==' if a == b else '!='} {key}: {a!r} | {b!r}")
+        print(f"[{status}] {key}: {a!r} | {b!r}")
 
     print(f"\nstrict env.yaml differences: {strict_diffs}")
     print(f"PolicyEnvConfig differences: {view_diffs}")
