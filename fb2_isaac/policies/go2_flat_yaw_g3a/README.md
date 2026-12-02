@@ -1,5 +1,10 @@
 # Go2 flat-terrain locomotion policy with in-place yaw (G3a)
 
+> **Status: NOT ACCEPTED (2026-12-02).** P8 evaluation with `configs/probe_g3a.yaml` (`multiply` friction): **FAIL (3 / 7 checks)**.
+> Removing `base_height_l2` without a swing-hip incentive led to a low crouching shuffle (`h_walk = 0.236 m`, `min_walk_z = 0.196 m`,
+> `22` body-floor contacts across `straight_0p3` and `wall_contact_0p3`, `0` debounced lift-offs in straight walking, and planted-foot
+> skidding in in-place yaw). Do not use as the default policy.
+
 | File | Content |
 |---|---|
 | `policy.pt` | TorchScript actor, MLP 48 -> 128 -> 128 -> 128 -> 12 (ELU), deterministic. SHA-256 `4e19e57b3d8a1300cde3071ee35d5963d57663321acd8dc54af64e9c39b36d23` |

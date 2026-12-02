@@ -71,9 +71,9 @@ def plot_hip_and_contacts(data: dict, npz: np.lib.npyio.NpzFile, name: str, path
 
         # Right panel: 4-foot contact bars (f > 0.5 N) + debounced lift-offs & stance duty
         ax_r = axes[r, 1]
-        lo_str = " ".join(f"{f[:2]}:{sm[f]['debounced_liftoffs']}" for f in FEET)
-        du_str = " ".join(f"{f[:2]}:{sm[f]['stance_duty_factor']:.2f}" for f in FEET)
-        _style(ax_r, f"{tname} ({name}) — foot contacts (>0.5 N) | liftoffs [{lo_str}] | duty [{du_str}]")
+        lo_str = "/".join(str(sm[f]["debounced_liftoffs"]) for f in FEET)
+        du_str = "/".join(f"{sm[f]['stance_duty_factor']:.2f}" for f in FEET)
+        _style(ax_r, f"{tname} ({name}) — contacts (>0.5 N) | LO [{lo_str}] | duty [{du_str}]")
         ax_r.grid(False)
         for fi, fname in enumerate(FEET):
             leg = fname[:2]

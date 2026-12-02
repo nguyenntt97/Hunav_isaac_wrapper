@@ -1,5 +1,11 @@
 # Go2 flat-terrain locomotion policy with in-place yaw + swing-gated hip abduction term (G3b)
 
+> **Status: NOT ACCEPTED (2026-12-02, 5 / 7 checks; closest candidate — awaiting decision).** P8 evaluation with `configs/probe_g3b.yaml`
+> (`multiply` friction): **0 falls and 0 body-floor contacts across all 10 trials**, upright walking (`h_walk = 0.360 m`, `min_walk_z = 0.311 m`),
+> `99.2 %` / `101.1 %` straight tracking (`0.5 / 0.8 m/s`), `0.36° / 0.46°` camera pitch/roll std, and clean 4-foot stepping in `yaw_neg_0p6`
+> (`99.8 %`, `-204°`, `6/6/6/6` lift-offs). Failed Check 1 (`yaw_pos_0p6` `FL_foot` stayed planted with `0` lift-offs; mean hip ROM `16.46° / 15.21°`
+> vs `21.65°` Step 1 gate) and Check 7 (`straight_0p5` mean hip RMS vel `1.120` vs `1.008 rad/s`). Also slow on `straight_0p3` (`30.3 %`).
+
 | File | Content |
 |---|---|
 | `policy.pt` | TorchScript actor, MLP 48 -> 128 -> 128 -> 128 -> 12 (ELU), deterministic. SHA-256 `6a3f81a1a6df4e0d09d4280491a163e592284c91b8dc8ee7fe233a5fef6ab7c8` |
