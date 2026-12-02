@@ -58,10 +58,12 @@ for _p in (_REPO_ROOT, _THIS_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from fb2_isaac.backends.robot_go2 import Go2RobotBackend  # noqa: E402
+from fb2_isaac.backends.robot_go2 import GO2_PHYSX_JOINT_NAMES, Go2RobotBackend  # noqa: E402
 from go2_metrics import (  # noqa: E402
     build_render_schedule,
+    compute_joint_metrics,
     compute_steady_metrics,
+    compute_stepping_metrics,
     compute_sudden_stop_metrics,
 )
 
@@ -83,6 +85,17 @@ def _parse_args() -> argparse.Namespace:
         "--skip-videos",
         action="store_true",
         help="Skip writing videos (telemetry still collected at render cadence).",
+    )
+    p.add_argument(
+        "--log-joints",
+        action="store_true",
+        help="Opt-in: log 12 joint angles/velocities and 4 foot contact forces per physics step.",
+    )
+    p.add_argument(
+        "--friction-combine-mode",
+        default=None,
+        choices=("average", "min", "multiply", "max"),
+        help="Opt-in override for floor physics material friction/restitution combine mode.",
     )
     return p.parse_args()
 
@@ -257,6 +270,14 @@ def _create_flat_mesh_floor(stage: Any, cfg: Dict[str, Any]) -> str:
     pmat.CreateStaticFrictionAttr().Set(float(cfg["floor_static_friction"]))
     pmat.CreateDynamicFrictionAttr().Set(float(cfg["floor_dynamic_friction"]))
     pmat.CreateRestitutionAttr().Set(float(cfg["floor_restitution"]))
+    f_combine = cfg.get("floor_friction_combine_mode")
+    r_combine = cfg.get("floor_restitution_combine_mode", f_combine)
+    if f_combine is not None or r_combine is not None:
+        px_mat = PhysxSchema.PhysxMaterialAPI.Apply(mat.GetPrim())
+        if f_combine is not None:
+            px_mat.CreateFrictionCombineModeAttr().Set(str(f_combine))
+        if r_combine is not None:
+            px_mat.CreateRestitutionCombineModeAttr().Set(str(r_combine))
     UsdShade.MaterialBindingAPI.Apply(prim).Bind(
         mat,
         bindingStrength=UsdShade.Tokens.strongerThanDescendants,
@@ -566,12 +587,68 @@ def _evaluate_pass_fail(
             f" AND four-feet-contact fraction of the steady physics steps < {max_four:.2f}"
             " AND 0 falls AND 0 body-floor contacts (both trials)"
         )
-        c1_extra = {
-            "four_feet_contact_fraction_steady_steps": four,
-            "four_feet_contact_fraction_steady_frames": four_frames,
-            "stepping_ok": stepping,
-            "no_fall_no_body_floor": clean,
-        }
+        c1_extra.update(
+            {
+                "four_feet_contact_fraction_steady_steps": four,
+                "four_feet_contact_fraction_steady_frames": four_frames,
+                "stepping_ok": stepping,
+                "no_fall_no_body_floor": clean,
+            }
+        )
+
+    # Opt-in G3 stepping + hip ROM clause for check 1
+    min_liftoffs = criteria.get("min_foot_liftoffs")
+    swing_range = criteria.get("swing_duration_range_s")
+    duty_range = criteria.get("stance_duty_range")
+    min_hip_rom = criteria.get("min_yaw_mean_hip_rom_deg")
+    if any(x is not None for x in (min_liftoffs, swing_range, duty_range, min_hip_rom)):
+        step_details: Dict[str, Any] = {}
+        stepping_g3_ok = True
+        hip_rom_g3_ok = True
+        for label, tr in (("yaw_pos", yp), ("yaw_neg", yn)):
+            sm = tr.get("stepping_metrics", {}).get("per_foot", {})
+            jm = tr.get("joint_metrics", {}).get("steady", {}).get("groups", {}).get("hip", {})
+            per_foot_ok: Dict[str, bool] = {}
+            for fname in ("FL_foot", "FR_foot", "RL_foot", "RR_foot"):
+                fd = sm.get(fname, {})
+                lo = fd.get("debounced_liftoffs")
+                ms = fd.get("median_swing_duration_s")
+                df = fd.get("stance_duty_factor")
+                f_ok = True
+                if min_liftoffs is not None:
+                    f_ok = f_ok and (lo is not None and int(lo) >= int(min_liftoffs))
+                if swing_range is not None:
+                    f_ok = f_ok and (ms is not None and float(swing_range[0]) <= float(ms) <= float(swing_range[1]))
+                if duty_range is not None:
+                    f_ok = f_ok and (df is not None and float(duty_range[0]) <= float(df) <= float(duty_range[1]))
+                per_foot_ok[fname] = bool(f_ok)
+                if not f_ok:
+                    stepping_g3_ok = False
+            mean_hip_rom = jm.get("mean_rom_deg")
+            h_ok = True
+            if min_hip_rom is not None:
+                h_ok = mean_hip_rom is not None and float(mean_hip_rom) >= float(min_hip_rom)
+                if not h_ok:
+                    hip_rom_g3_ok = False
+            step_details[label] = {
+                "per_foot_ok": per_foot_ok,
+                "mean_hip_rom_deg": mean_hip_rom,
+                "hip_rom_ok": bool(h_ok),
+            }
+        clean_g3 = all((not t.get("fell", True)) and int(t.get("body_floor_contacts", 1)) == 0 for t in (yp, yn))
+        c1_pass = c1_pass and stepping_g3_ok and hip_rom_g3_ok and clean_g3
+        c1_rule += (
+            f" AND every foot liftoffs >= {min_liftoffs}, median swing in {swing_range} s, "
+            f"stance duty in {duty_range}, mean hip ROM >= {min_hip_rom} deg"
+        )
+        c1_extra.update(
+            {
+                "g3_stepping_ok": bool(stepping_g3_ok),
+                "g3_hip_rom_ok": bool(hip_rom_g3_ok),
+                "g3_no_fall_no_body_floor": bool(clean_g3),
+                "g3_details": step_details,
+            }
+        )
 
     # Check 2: straight 0.3 m/s with 0 body-floor contacts
     s03 = trials.get("straight_0p3", {})
@@ -653,6 +730,60 @@ def _evaluate_pass_fail(
             "total_heading_change_deg": wt.get("heading", {}).get("total_heading_change_deg"),
         },
     }
+
+    # Opt-in Check 6: straight_0p5 and straight_0p8 vx tracking >= threshold
+    min_str_ratio = criteria.get("min_straight_tracking_ratio")
+    if min_str_ratio is not None:
+        min_str_pct = float(min_str_ratio) * 100.0
+        s05 = trials.get("straight_0p5", {})
+        s08 = trials.get("straight_0p8", {})
+        s05_pct = _tracking_pct(s05.get("vx_body_mps", {}).get("mean"), 0.5)
+        s08_pct = _tracking_pct(s08.get("vx_body_mps", {}).get("mean"), 0.8)
+        c6_pass = (
+            s05_pct is not None
+            and s08_pct is not None
+            and s05_pct >= min_str_pct
+            and s08_pct >= min_str_pct
+        )
+        checks["check_6_straight_tracking"] = {
+            "pass": bool(c6_pass),
+            "rule": f"straight_0p5 and straight_0p8 vx tracking >= {min_str_pct:.0f}%",
+            "straight_0p5_vx_tracking_pct": s05_pct,
+            "straight_0p8_vx_tracking_pct": s08_pct,
+        }
+
+    # Opt-in Check 7: anti-hacking (straight_0p5 hip RMS vel + camera pitch/roll std)
+    max_hip_vel = criteria.get("max_straight_0p5_mean_hip_rms_vel_radps")
+    max_pitch_std = criteria.get("max_straight_0p5_cam_pitch_std_deg")
+    max_roll_std = criteria.get("max_straight_0p5_cam_roll_std_deg")
+    if any(x is not None for x in (max_hip_vel, max_pitch_std, max_roll_std)):
+        s05 = trials.get("straight_0p5", {})
+        s05_hip_vel = (
+            s05.get("joint_metrics", {})
+            .get("steady", {})
+            .get("groups", {})
+            .get("hip", {})
+            .get("mean_rms_vel_radps")
+        )
+        s05_pitch_std = s05.get("cam_pitch_up_deg", {}).get("std")
+        s05_roll_std = s05.get("cam_roll_deg", {}).get("std")
+        v_ok = True if max_hip_vel is None else (s05_hip_vel is not None and float(s05_hip_vel) <= float(max_hip_vel))
+        p_ok = True if max_pitch_std is None else (s05_pitch_std is not None and float(s05_pitch_std) <= float(max_pitch_std))
+        r_ok = True if max_roll_std is None else (s05_roll_std is not None and float(s05_roll_std) <= float(max_roll_std))
+        checks["check_7_anti_hacking"] = {
+            "pass": bool(v_ok and p_ok and r_ok),
+            "rule": (
+                f"straight_0p5 mean hip RMS vel <= {max_hip_vel} rad/s, "
+                f"cam pitch std <= {max_pitch_std} deg, cam roll std <= {max_roll_std} deg"
+            ),
+            "straight_0p5_mean_hip_rms_vel_radps": s05_hip_vel,
+            "straight_0p5_cam_pitch_std_deg": s05_pitch_std,
+            "straight_0p5_cam_roll_std_deg": s05_roll_std,
+            "hip_vel_ok": bool(v_ok),
+            "cam_pitch_std_ok": bool(p_ok),
+            "cam_roll_std_ok": bool(r_ok),
+        }
+
     return {
         "overall_pass": all(c["pass"] for c in checks.values()),
         "checks": checks,
@@ -663,6 +794,9 @@ def main() -> int:
     args = _parse_args()
     with open(args.config, "r", encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh)
+    if args.friction_combine_mode is not None:
+        cfg.setdefault("stage", {})["floor_friction_combine_mode"] = args.friction_combine_mode
+    log_joints = bool(args.log_joints or cfg.get("logging", {}).get("log_joints", False))
 
     os.makedirs(args.out, exist_ok=True)
     video_dir = os.path.join(args.out, "videos")
@@ -795,8 +929,12 @@ def main() -> int:
 
         robot.register_physics_callback()
 
-        record_feet = cfg["pass_criteria"].get("max_four_feet_contact_fraction") is not None
+        record_feet = (
+            cfg["pass_criteria"].get("max_four_feet_contact_fraction") is not None
+            or log_joints
+        )
         feet_order = ("FL_foot", "FR_foot", "RL_foot", "RR_foot")
+        joint_npz_arrays: Dict[str, np.ndarray] = {}
 
         def _poll_contacts(dt: float, t_now: float, state: Dict[str, Any]) -> int:
             fm = _to_numpy(rp_contacts.get_contact_force_matrix(dt=dt))
@@ -806,11 +944,17 @@ def main() -> int:
             body_floor_step = 0
             if record_feet:
                 state["feet_contact_step"] = [False] * len(feet_order)
+            if log_joints:
+                state["feet_force_step"] = [0.0] * len(feet_order)
             for idx, link_path in enumerate(rp_contacts.prim_paths):
                 wf = float(wall_norms[idx])
                 ff = float(floor_norms[idx])
-                if record_feet and link_path.rsplit("/", 1)[-1] in feet_order:
-                    state["feet_contact_step"][feet_order.index(link_path.rsplit("/", 1)[-1])] = ff > 0.5
+                link_name = link_path.rsplit("/", 1)[-1]
+                if record_feet and link_name in feet_order:
+                    fi = feet_order.index(link_name)
+                    state["feet_contact_step"][fi] = ff > 0.5
+                    if log_joints:
+                        state["feet_force_step"][fi] = ff
                 if ff > 0.5:
                     if _is_body_link(link_path):
                         state["body_floor_events"] += 1
@@ -930,6 +1074,10 @@ def main() -> int:
 
             samples: List[Dict[str, Any]] = []
             render_times_s: List[float] = []
+            jt_t: List[float] = []
+            jt_q: List[np.ndarray] = []
+            jt_qd: List[np.ndarray] = []
+            jt_ff: List[List[float]] = []
             step_counter = 0
 
             for entry in schedule:
@@ -980,6 +1128,12 @@ def main() -> int:
                     )
                     if record_feet:
                         samples[-1]["feet_contact"] = list(c_state["feet_contact_step"])
+                    if log_joints:
+                        js = robot.joint_state()
+                        jt_t.append(t_now)
+                        jt_q.append(js["joint_pos_rad"])
+                        jt_qd.append(js["joint_vel_radps"])
+                        jt_ff.append(list(c_state["feet_force_step"]))
 
                     if is_render:
                         render_times_s.append(t_now)
@@ -1008,7 +1162,7 @@ def main() -> int:
                     vid_info["external"] = w_ext.close()
                 result["videos"][vid_key] = vid_info
 
-            return {
+            out_trial: Dict[str, Any] = {
                 "settle_stats": settle_stats,
                 "physics_hz": physics_hz,
                 "policy_decimation": robot.decimation,
@@ -1027,6 +1181,14 @@ def main() -> int:
                     "wall_events_sample": c_state["wall_events"][:30],
                 },
             }
+            if log_joints:
+                out_trial["joint_trace"] = {
+                    "t": np.asarray(jt_t, dtype=np.float64),
+                    "q": np.asarray(jt_q, dtype=np.float32),
+                    "qd": np.asarray(jt_qd, dtype=np.float32),
+                    "foot_forces_n": np.asarray(jt_ff, dtype=np.float32),
+                }
+            return out_trial
 
         # =====================================================================
         # Phase 1: Measure walking base height h_walk on straight 0.5 m/s and
@@ -1070,6 +1232,16 @@ def main() -> int:
             f"contact_filter_prim_paths_expr=[{wall_path!r}, {floor_path!r}])"
         )
         result["policy_and_actuators"]["contact_tracked_links"] = list(rp_contacts.prim_paths)
+        if cfg["stage"].get("floor_friction_combine_mode") is not None:
+            result["policy_and_actuators"]["floor_friction_combine_mode"] = str(
+                cfg["stage"]["floor_friction_combine_mode"]
+            )
+            result["policy_and_actuators"]["floor_restitution_combine_mode"] = str(
+                cfg["stage"].get(
+                    "floor_restitution_combine_mode",
+                    cfg["stage"]["floor_friction_combine_mode"],
+                )
+            )
 
         result["calibration_straight_0p5"] = {
             "standing_base_z_mean_m": h_stand_pre,
@@ -1185,6 +1357,31 @@ def main() -> int:
                     steady_after_s=float(trial["steady_after_s"]),
                     steady_end_s=float(trial["cruise_s"]) if ttype == "sudden_stop" else None,
                 )
+            if log_joints and "joint_trace" in raw:
+                jt = raw["joint_trace"]
+                steady_end = float(trial["cruise_s"]) if ttype == "sudden_stop" else None
+                metrics["joint_metrics"] = compute_joint_metrics(
+                    t_s=jt["t"],
+                    q_rad=jt["q"],
+                    qd_radps=jt["qd"],
+                    joint_names=GO2_PHYSX_JOINT_NAMES,
+                    steady_after_s=float(trial["steady_after_s"]),
+                    steady_end_s=steady_end,
+                )
+                metrics["stepping_metrics"] = compute_stepping_metrics(
+                    t_s=jt["t"],
+                    foot_forces_n=jt["foot_forces_n"],
+                    feet_order=feet_order,
+                    steady_after_s=float(trial["steady_after_s"]),
+                    steady_end_s=steady_end,
+                    contact_force_thresh_n=0.5,
+                    debounce_min_steps=8,
+                    physics_dt=physics_dt,
+                )
+                joint_npz_arrays[f"{tname}__t"] = jt["t"]
+                joint_npz_arrays[f"{tname}__q"] = jt["q"]
+                joint_npz_arrays[f"{tname}__qd"] = jt["qd"]
+                joint_npz_arrays[f"{tname}__foot_forces_n"] = jt["foot_forces_n"]
             metrics["frame_displacement"] = fdisp
             metrics["settle_stats"] = raw["settle_stats"]
             metrics["physics_hz"] = raw["physics_hz"]
@@ -1283,6 +1480,36 @@ def main() -> int:
             "wall_contact_detected": first_ct is not None,
             "rendered_trace": _compact_rendered_trace(wc_samples),
         }
+        if log_joints and "joint_trace" in raw_wc:
+            jt = raw_wc["joint_trace"]
+            result["wall_contact"]["joint_metrics"] = compute_joint_metrics(
+                t_s=jt["t"],
+                q_rad=jt["q"],
+                qd_radps=jt["qd"],
+                joint_names=GO2_PHYSX_JOINT_NAMES,
+                steady_after_s=1.5,
+                steady_end_s=first_ct,
+            )
+            result["wall_contact"]["stepping_metrics"] = compute_stepping_metrics(
+                t_s=jt["t"],
+                foot_forces_n=jt["foot_forces_n"],
+                feet_order=feet_order,
+                steady_after_s=1.5,
+                steady_end_s=first_ct,
+                contact_force_thresh_n=0.5,
+                debounce_min_steps=8,
+                physics_dt=physics_dt,
+            )
+            joint_npz_arrays[f"{wc['name']}__t"] = jt["t"]
+            joint_npz_arrays[f"{wc['name']}__q"] = jt["q"]
+            joint_npz_arrays[f"{wc['name']}__qd"] = jt["qd"]
+            joint_npz_arrays[f"{wc['name']}__foot_forces_n"] = jt["foot_forces_n"]
+            joint_npz_arrays["joint_names"] = np.asarray(GO2_PHYSX_JOINT_NAMES)
+            joint_npz_arrays["feet_order"] = np.asarray(feet_order)
+            out_npz = os.path.join(args.out, "joints_telemetry.npz")
+            np.savez_compressed(out_npz, **joint_npz_arrays)
+            result["joints_telemetry_npz"] = out_npz
+            print(f"[p8_go2_hunav] wrote {out_npz}", flush=True)
 
         result["frame_displacement_summary"] = {
             "thresh_m": disp_thresh,

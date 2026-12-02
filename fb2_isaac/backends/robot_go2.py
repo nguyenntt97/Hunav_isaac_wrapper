@@ -857,6 +857,17 @@ class Go2RobotBackend:
             "cam_roll_deg": float(cam_roll),
         }
 
+    def joint_state(self) -> Dict[str, Any]:
+        """Read current 12-DOF joint positions [rad] and velocities [rad/s] in PhysX DOF order."""
+        art = self.runner.articulation
+        q = _to_numpy(art.get_dof_positions())[0].astype(np.float64)
+        qd = _to_numpy(art.get_dof_velocities())[0].astype(np.float64)
+        return {
+            "joint_names": list(GO2_PHYSX_JOINT_NAMES),
+            "joint_pos_rad": q,
+            "joint_vel_radps": qd,
+        }
+
     def actuator_diagnostics(self) -> Dict[str, Any]:
         """Return verified runtime metadata for policy and explicit DCMotor actuation."""
         actuators = getattr(self.runner, "_actuators", None) if self.runner is not None else None

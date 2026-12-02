@@ -459,3 +459,156 @@ def compare_200_vs_240(
         "max_rel_diff_pct": float(max(valid_rel)) if valid_rel else None,
         "equivalent": bool(checks) and all(c["within_threshold"] for c in checks),
     }
+
+
+def compute_joint_metrics(
+    t_s: np.ndarray,
+    q_rad: np.ndarray,
+    qd_radps: np.ndarray,
+    joint_names: Sequence[str],
+    steady_after_s: float,
+    steady_end_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute per-joint range of motion [deg] and RMS velocity [rad/s] for steady and full windows.
+
+    Args:
+        t_s: Shape ``(N,)`` physics step timestamps in seconds.
+        q_rad: Shape ``(N, J)`` joint angles in radians.
+        qd_radps: Shape ``(N, J)`` joint angular velocities in rad/s.
+        joint_names: Length-``J`` joint names (PhysX DOF order).
+        steady_after_s: Start of steady window [s].
+        steady_end_s: Optional end of steady window [s].
+    """
+    t_arr = np.asarray(t_s, dtype=np.float64)
+    q_arr = np.asarray(q_rad, dtype=np.float64)
+    qd_arr = np.asarray(qd_radps, dtype=np.float64)
+
+    def _window_stats(mask: np.ndarray) -> Dict[str, Any]:
+        idx = np.nonzero(mask)[0]
+        if idx.size == 0:
+            return {"n_steps": 0, "per_joint": {}, "groups": {}}
+        qw = q_arr[idx]
+        qdw = qd_arr[idx]
+        rom_deg = np.rad2deg(np.max(qw, axis=0) - np.min(qw, axis=0))
+        q_min_deg = np.rad2deg(np.min(qw, axis=0))
+        q_max_deg = np.rad2deg(np.max(qw, axis=0))
+        q_mean_deg = np.rad2deg(np.mean(qw, axis=0))
+        rms_vel = np.sqrt(np.mean(qdw * qdw, axis=0))
+
+        per_joint: Dict[str, Dict[str, float]] = {}
+        for j, name in enumerate(joint_names):
+            per_joint[str(name)] = {
+                "rom_deg": float(rom_deg[j]),
+                "rms_vel_radps": float(rms_vel[j]),
+                "min_deg": float(q_min_deg[j]),
+                "max_deg": float(q_max_deg[j]),
+                "mean_deg": float(q_mean_deg[j]),
+            }
+
+        groups: Dict[str, Dict[str, float]] = {}
+        for grp in ("hip", "thigh", "calf"):
+            g_idx = [j for j, n in enumerate(joint_names) if f"_{grp}_" in str(n)]
+            if g_idx:
+                groups[grp] = {
+                    "mean_rom_deg": float(np.mean(rom_deg[g_idx])),
+                    "min_rom_deg": float(np.min(rom_deg[g_idx])),
+                    "max_rom_deg": float(np.max(rom_deg[g_idx])),
+                    "mean_rms_vel_radps": float(np.mean(rms_vel[g_idx])),
+                    "max_rms_vel_radps": float(np.max(rms_vel[g_idx])),
+                }
+        return {"n_steps": int(idx.size), "per_joint": per_joint, "groups": groups}
+
+    steady_mask = t_arr >= float(steady_after_s)
+    if steady_end_s is not None:
+        steady_mask &= t_arr <= float(steady_end_s)
+    full_mask = np.ones(t_arr.shape[0], dtype=bool)
+    return {
+        "joint_names": [str(n) for n in joint_names],
+        "steady_window_s": [float(steady_after_s), float(steady_end_s) if steady_end_s is not None else None],
+        "steady": _window_stats(steady_mask),
+        "full": _window_stats(full_mask),
+    }
+
+
+def compute_stepping_metrics(
+    t_s: np.ndarray,
+    foot_forces_n: np.ndarray,
+    feet_order: Sequence[str],
+    steady_after_s: float,
+    steady_end_s: Optional[float] = None,
+    contact_force_thresh_n: float = 0.5,
+    debounce_min_steps: int = 8,
+    physics_dt: float = 0.005,
+) -> Dict[str, Any]:
+    """Compute debounced per-foot stepping metrics in the steady window.
+
+    A foot is in contact (stance) when ``force > contact_force_thresh_n``.
+    A debounced lift-off is a stance-to-swing transition inside the steady window whose
+    subsequent contiguous swing bout (``force <= contact_force_thresh_n``) lasts at
+    least ``debounce_min_steps`` physics steps (default 8 steps = 40 ms at 200 Hz).
+    """
+    t_arr = np.asarray(t_s, dtype=np.float64)
+    f_arr = np.asarray(foot_forces_n, dtype=np.float64)
+    mask = t_arr >= float(steady_after_s)
+    if steady_end_s is not None:
+        mask &= t_arr <= float(steady_end_s)
+    idx = np.nonzero(mask)[0]
+    if idx.size == 0:
+        return {
+            "feet_order": [str(f) for f in feet_order],
+            "n_steady_steps": 0,
+            "contact_force_thresh_n": float(contact_force_thresh_n),
+            "debounce_min_steps": int(debounce_min_steps),
+            "debounce_min_s": float(debounce_min_steps * physics_dt),
+            "per_foot": {},
+        }
+
+    fw = f_arr[idx]
+    contact = fw > float(contact_force_thresh_n)
+    n_steps = int(contact.shape[0])
+    per_foot: Dict[str, Dict[str, Any]] = {}
+    for fi, fname in enumerate(feet_order):
+        c = contact[:, fi]
+        stance_duty = float(np.mean(c))
+        # Find all contiguous swing bouts (c == False)
+        swing = (~c).astype(np.int8)
+        padded = np.concatenate([[0], swing, [0]])
+        diff = np.diff(padded)
+        starts = np.flatnonzero(diff == 1)
+        ends = np.flatnonzero(diff == -1)
+
+        debounced_bouts_s: List[float] = []
+        complete_debounced_bouts_s: List[float] = []
+        raw_swing_bouts = int(len(starts))
+        for s_i, e_i in zip(starts, ends):
+            # Require a true stance->swing transition (s_i > 0) for a lift-off inside the steady window
+            if s_i == 0:
+                continue
+            length = int(e_i - s_i)
+            if length >= int(debounce_min_steps):
+                dur_s = float(length * physics_dt)
+                debounced_bouts_s.append(dur_s)
+                if e_i < n_steps:
+                    complete_debounced_bouts_s.append(dur_s)
+
+        # Use complete bouts when available so boundary truncation doesn't skew median; else all debounced bouts
+        med_source = complete_debounced_bouts_s if complete_debounced_bouts_s else debounced_bouts_s
+        per_foot[str(fname)] = {
+            "debounced_liftoffs": int(len(debounced_bouts_s)),
+            "median_swing_duration_s": float(np.median(med_source)) if med_source else None,
+            "mean_swing_duration_s": float(np.mean(med_source)) if med_source else None,
+            "stance_duty_factor": stance_duty,
+            "raw_swing_bouts": raw_swing_bouts,
+            "mean_contact_force_n": float(np.mean(fw[:, fi])),
+            "max_contact_force_n": float(np.max(fw[:, fi])),
+        }
+
+    return {
+        "feet_order": [str(f) for f in feet_order],
+        "n_steady_steps": n_steps,
+        "steady_duration_s": float(n_steps * physics_dt),
+        "contact_force_thresh_n": float(contact_force_thresh_n),
+        "debounce_min_steps": int(debounce_min_steps),
+        "debounce_min_s": float(debounce_min_steps * physics_dt),
+        "per_foot": per_foot,
+    }
