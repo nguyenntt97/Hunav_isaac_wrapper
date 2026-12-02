@@ -234,6 +234,13 @@ fb2_isaac/
     26-32 deg and stops). Next decision: train an own policy with in-place yaw, or accept the checkpoint with a
     minimum creep speed during turns.
 - Step 1: enrollment capture of one character (from P6) for the downstream avatar check.
+  - Capture done (`scripts/enroll/e1_capture.py`, `configs/e1_capture.yaml`, preview `scripts/enroll/e1_preview.py`):
+    F_Business_02, static A-pose, 360 deg root turn, 900 frames at 30 Hz, matte wall / floor, one dome light, 100 % valid
+    depth, whole body in view on every frame. One `rep.orchestrator.step()` per frame pairs rgb / depth / mask with the
+    pose of the same frame (checked with 40 deg yaw jumps: joints in mask 1.000 current vs 0.866 previous frame; the
+    skinned-mesh test on the capture itself peaks at offset 0).
+  - Character height: use the union of the Mesh extents (1.607 m, equal to the skinned mesh). The bound of the character
+    prim (1.73 m) includes the SkelRoot skeleton padding and reaches 12 cm below the floor.
 - Step 2: `corner` indoor build + static maps; check: zero intrusion into the ROI, flow anchors aligned < 1 cm.
 - Step 3: WalkerBackend + corner crowd (10 / 20 walkers, 60 s, deterministic seeds, no wall penetration).
 - Step 4: RobotBackend (physics Go2), collision, terminator, exporter; check: exported sequences load downstream,
