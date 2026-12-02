@@ -30,7 +30,7 @@ robot:
   prim_path: "/World/Go2"
   usd_rel_path: "Isaac/IsaacLab/Robots/Unitree/Go2/go2.usd"
   policy_source_rel_dir: "fb2_isaac/policies/go2_flat_yaw"
-  expected_policy_sha256: null   # set to the exported policy.pt hash before the evaluation
+  expected_policy_sha256: "36a590cc33141f386ae6eded1246726e4151dd54ca5ba3167046a96da4f7892d"
   policy_name: "go2_flat_yaw"
   spawn_pos: [0.0, 0.0, 0.45]
   spawn_quat_wxyz: [1.0, 0.0, 0.0, 0.0]
