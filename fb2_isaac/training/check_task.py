@@ -7,6 +7,7 @@ a. Command path: 10 environment steps with 64 environments. Prints every environ
 b. Reward terms: prints every term with weight, function and parameters, and probes which terms depend on the velocity
    command: each term is evaluated on the SAME simulation state for several injected commands.
 c. Backend, robot asset, actuator and timing facts as seen by the running environment.
+d. Writes ``IO_descriptors.yaml`` (observation / action layout as Isaac Lab describes it) next to the JSON.
 
 Usage (Isaac Lab venv):
     HEADLESS=1 python fb2_isaac/training/check_task.py --viz none --device cuda:0 --out <dir>
@@ -212,6 +213,7 @@ def main() -> None:
             check_runtime(raw, out)
             check_commands(raw, out)
             check_rewards(raw, out)
+        raw.export_IO_descriptors(args.out)  # deprecated in Isaac Lab 3.0 but still available
         path = os.path.join(args.out, "check_task.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1, default=str)
