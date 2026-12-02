@@ -161,7 +161,8 @@ removed):
   equivalent (the policy would run at 60 Hz);
 - policy: the policy shipped with 6.2 walks forward but crouches (base 0.13-0.15 m while walking), does not turn in
   place and drags its body at 0.3 m/s, so it is not used. Candidate: an external flat-terrain checkpoint wrapped with
-  `PolicyArtifact` / `PolicySpec` (`backends/robot_go2.py`); status in §7 (Step 0 G);
+  `PolicyArtifact` / `PolicySpec` (`backends/robot_go2.py`); status in §7 (Step 0 G). An own policy trained with
+  Isaac Lab 3.0 (`training/`, `policies/go2_flat_yaw/`) exists but failed its evaluation (§7, G2) and is not used;
 - camera mount: child prim of the base link, x +0.23 m, pitch 9.67 deg up, roll 0; the local z offset is chosen so
   that the WALKING camera is 0.43 m above the floor (offset = 0.43 m - walking base height). With the external
   flat-terrain checkpoint (walking base 0.3215 m at 0.5 m/s): local z = +0.1085 m, measured camera height 0.437 m
@@ -195,6 +196,8 @@ fb2_isaac/
   configs/                 corner.yaml, camera.yaml, probe.yaml
   core/                    frames.py, interfaces.py, terminator.py, exporter.py, static_map.py
   backends/                isaac_world.py, walker_*.py, robot_go2.py, collision_geometric.py
+  training/                Isaac Lab 3.0 task, launcher, pre-training checks and plots (own venv, not used at run time)
+  policies/                exported policies (policy.pt + env.yaml + README, small files)
   scenes/                  corner_builder.py (--env indoor|outdoor), corner_crowd.py
   scripts/                 probe_step0.py, capture_enroll.py, run_episode.py
   tests/                   CPU-only unit tests (frames, terminator, exporter)
@@ -233,6 +236,27 @@ fb2_isaac/
     96 % / 104 %); in-place yaw FAILS (+-0.6 rad/s with zero linear velocity: the feet stay planted, the body twists
     26-32 deg and stops). Next decision: train an own policy with in-place yaw, or accept the checkpoint with a
     minimum creep speed during turns.
+  - **G2 (own policy with in-place yaw, Isaac Lab 3.0.0, 2026-12-02): FAIL, 3 / 5 pre-declared checks** (config
+    `configs/probe_g2.yaml`, same 10 trials as G; check 1 = yaw >= 70 % of +-0.6 rad/s, |dyaw| >= 90 deg, four-feet-contact
+    fraction < 95 %, no fall, no body-floor contact). Task: `Isaac-Velocity-Flat-UnitreeGo2` (3.0 name of
+    `Isaac-Velocity-Flat-Unitree-Go2-v0`) with two changes: `feet_air_time` also active for |wz| > 0.1, and 20 % of the
+    environments with pure in-place yaw commands; PhysX backend, actuators of the external checkpoint (explicit DC motor,
+    kp 25, kd 0.5, effort 23.5, velocity 30); 4096 environments, 1500 iterations, seed 42, 10 min on GPU 0. Training
+    converged (mean reward 35.8, 99 % of the episodes reach the time limit), but in P8:
+    - check 1 FAIL: `yaw_pos_0p6` falls at t = 2.2 s (rolls over); `yaw_neg_0p6` turns 171 deg at 80 % of the command;
+    - check 4 FAIL (the same fall); checks 2, 3 (base 0.354-0.400 m), 5 (vx 81 %, wz 91 %) pass, but `walk_turn` stumbles at
+      t = 2.5 s (base 0.268 m, pitch -17 deg);
+    - gait: the feet drag (swing times 5-35 ms for three legs, the RL foot is off the floor ~75 % of the time), tracking
+      84 % at 0.5 m/s (external checkpoint: 98 %), camera pitch std 1.6 deg at 0.5 m/s (external: 0.4 deg).
+    Nothing was tuned or retrained after the failure. Untested candidate causes: the Isaac Lab 3.0 default rewards differ
+    from the ones of the external checkpoint (`base_height_l2` -30 with target 0.40 m is new, `action_rate_l2` is halved);
+    `feet_air_time` is (air time - 0.5 s) per touchdown and therefore a penalty for every swing shorter than 0.5 s; the P8
+    floor and robot materials average their friction (0.9 / 0.8) while training multiplies it (0.8 / 0.6).
+  - The part G re-run with the edited P8 script is bit-identical in all telemetry (35,879 fields; only paths, time
+    stamps and video file sizes differ), so the opt-in foot-contact clause does not change the default behaviour.
+  - Isaac Lab 3.0 integration notes: `IsaacLab 3.0.0` + `isaacsim 6.2.0.0` + Python 3.12 in their own venv; its exported
+    spawn fragments (`func:` keys, lists) and renamed actuator limits are not understood by Isaac Sim 6.2's
+    `PolicyEnvConfig` / runner, so the task pins the older classes and gives the limits under both names.
 - Step 1: enrollment capture of one character (from P6) for the downstream avatar check.
   - Capture done (`scripts/enroll/e1_capture.py`, `configs/e1_capture.yaml`, preview `scripts/enroll/e1_preview.py`):
     F_Business_02, static A-pose, 360 deg root turn, 900 frames at 30 Hz, matte wall / floor, one dome light, 100 % valid
@@ -252,14 +276,17 @@ fb2_isaac/
 ## 8. Licences
 - FB2 code and scene data: MIT (keep the notice in `THIRD_PARTY_LICENSES/` when code is adapted).
 - This repo: MIT (`src/package.xml`).
+- Isaac Lab: BSD-3-Clause (Copyright (c) 2022-2026, The Isaac Lab Project Developers). Not vendored; `training/` imports
+  it. `training/go2_flat_yaw/mdp.py` adapts one reward function (`feet_air_time`) and keeps the copyright notice.
 - NVIDIA USD assets (characters, environments, Go2): NVIDIA Isaac Sim Additional Software and Materials License:
   never commit `.usd` assets; load them from the asset root at run time.
 - FB2 third-party baselines (OA-VAT and TrackVLA without licence, KPR Hippocratic 3.0, YOLO AGPL, ...): never vendored;
   run from an external checkout.
 
 ## 9. Open questions
-1. Go2 policy: the external flat-terrain checkpoint fails pure in-place yaw (Step 0 G); own training with in-place
-   yaw commands, or a creep-speed workaround.
+1. Go2 policy: the external flat-terrain checkpoint fails pure in-place yaw (Step 0 G); the first own policy with in-place
+   yaw commands fails too (§7, G2: it falls in one of the two yaw directions). Open: which rewards / friction setting to use
+   next, or a creep-speed workaround.
 2. Character turns: whole-body snaps of 10-28 cm at lane-end turns with behavior.core (Step 0 P5); whether a softer
    turn command (earlier direction change, `idle(facing)` before reversing) removes them is untested.
 3. Annotator latency: pairing of images / masks with the poses they were rendered from (Step 0 P5; Step 4 check).
