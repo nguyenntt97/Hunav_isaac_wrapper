@@ -114,9 +114,8 @@ def plot_summary(ref, new, ref_name, new_name, path):
             ax.annotate(f"{vi:.0f}", (xi, max(vi, 0)), ha="center", va="bottom", fontsize=7, color=MUTED)
     ax.axhline(100, color=MUTED, lw=1)
     ax.plot([2.55, 4.45], [70, 70], color=INK, lw=1.2, ls="--")
-    ax.annotate("check 1: 70 %", (3.5, 71), ha="center", va="bottom", fontsize=7, color=INK)
+    ax.annotate("70 %", (3.5, 71), ha="center", va="bottom", fontsize=7, color=INK)
     ax.set_xticks(x, labels, fontsize=6.5, rotation=40, ha="right")
-    ax.legend(fontsize=8, frameon=False, loc="lower right", labelcolor=INK)
 
     ax = axes[0, 1]
     style(ax, "(b) Heading change in the in-place yaw trials [deg]")
@@ -128,11 +127,10 @@ def plot_summary(ref, new, ref_name, new_name, path):
                         color=MUTED, va="center")
     tt = np.linspace(0, 6, 2)
     for s in (1, -1):
-        ax.plot(tt, s * math.degrees(0.6) * tt, color=MUTED, lw=1, ls=":", label="command" if s == 1 else None)
+        ax.plot(tt, s * math.degrees(0.6) * tt, color=MUTED, lw=1, ls=":")
         ax.axhline(s * 90, color=INK, lw=0.8, ls="--")
-    ax.annotate("check 1: 90 deg", (0.05, 93), fontsize=7, color=INK)
+    ax.annotate("check 1: 90 deg", (6.05, 93), fontsize=7, color=INK, ha="right")
     ax.set_xlabel("time [s]", fontsize=8, color=MUTED)
-    ax.legend(fontsize=8, frameon=False, loc="upper left", bbox_to_anchor=(0.0, 0.86), labelcolor=INK)
 
     ax = axes[1, 0]
     style(ax, "(c) Base height, steady-state mean [m]")
@@ -144,10 +142,10 @@ def plot_summary(ref, new, ref_name, new_name, path):
         for xi, vi in zip(xn + off, v):
             ax.annotate(f"{vi:.3f}", (xi, vi), ha="center", va="bottom", fontsize=6.5, color=MUTED)
     ax.axhline(0.28, color=INK, lw=1.2, ls="--")
-    ax.annotate("check 3: 0.28 m", (len(names) - 0.5, 0.283), fontsize=7, color=INK, ha="right")
+    ax.annotate("0.28", (len(names) - 0.45, 0.282), fontsize=7, color=INK, ha="left", va="bottom")
+    ax.set_xlim(-0.6, len(names) - 0.1)
     ax.set_ylim(0, 0.46)
     ax.set_xticks(xn, names, fontsize=6.5, rotation=40, ha="right")
-    ax.legend(fontsize=8, frameon=False, loc="lower right", labelcolor=INK, facecolor=SURFACE)
 
     ax = axes[1, 1]
     style(ax, "(d) Yaw rate in the in-place yaw trials [rad/s], mean of 10 frames")
@@ -160,11 +158,15 @@ def plot_summary(ref, new, ref_name, new_name, path):
     for s in (1, -1):
         ax.axhline(s * 0.6, color=MUTED, lw=1, ls=":")
         ax.axhline(s * 0.42, color=INK, lw=0.8, ls="--")
-    ax.annotate("command 0.6", (0.05, 0.615), fontsize=7, color=MUTED)
-    ax.annotate("check 1: 0.42", (0.05, 0.435), fontsize=7, color=INK)
+    ax.annotate("command 0.6", (0.35, 0.615), fontsize=7, color=MUTED)
+    ax.annotate("0.42", (5.9, 0.435), fontsize=7, color=INK)
     ax.set_xlabel("time [s]", fontsize=8, color=MUTED)
-    ax.legend(fontsize=8, frameon=False, loc="center right", labelcolor=INK)
-    fig.tight_layout()
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in (C_REF, C_NEW)]
+    handles.append(plt.Line2D([], [], color=MUTED, lw=1, ls=":"))
+    handles.append(plt.Line2D([], [], color=INK, lw=1.2, ls="--"))
+    fig.legend(handles, [ref_name, new_name, "command (b, d)", "pre-declared pass limit"], loc="upper left", ncol=4,
+               fontsize=9, frameon=False, labelcolor=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.965))
     fig.savefig(path, dpi=130, facecolor=SURFACE)
     print(f"wrote {path}")
 
