@@ -33,6 +33,7 @@ from isaaclab.app import add_launcher_args, launch_simulation  # noqa: E402
 from isaaclab_tasks.utils import resolve_task_config  # noqa: E402
 
 from fb2_isaac.training.go2_flat_yaw import TASK_ID  # noqa: E402
+import fb2_isaac.training.go2_flat_yaw_g3  # noqa: E402, F401  (registers G3a / G3b tasks)
 
 N_STEPS = 10
 N_RESAMPLE = 400
@@ -118,8 +119,13 @@ def check_rewards(env, out: dict) -> None:
         cfg = rm.get_term_cfg(name)
         func = cfg.func
         params = {
-            k: (v if isinstance(v, (int, float, str)) else f"{v.name}:{v.body_names or v.joint_names}")
-            for k, v in cfg.params.items() if v is not None
+            k: (
+                v
+                if isinstance(v, (int, float, str, tuple, list))
+                else f"{v.name}:{v.body_names or v.joint_names}"
+            )
+            for k, v in cfg.params.items()
+            if v is not None
         }
         terms.append({"name": name, "weight": cfg.weight, "func": f"{func.__module__}:{func.__qualname__}",
                       "params": params})
@@ -135,7 +141,9 @@ def check_rewards(env, out: dict) -> None:
     probes = {
         "stand (0, 0, 0)": (0.0, 0.0, 0.0),
         "yaw (0, 0, 0.6)": (0.0, 0.0, 0.6),
+        "yaw (0, 0, -0.6)": (0.0, 0.0, -0.6),
         "yaw (0, 0, 0.05)": (0.0, 0.0, 0.05),
+        "yaw (0, 0, 0.12)": (0.0, 0.0, 0.12),
         "walk (0.5, 0, 0)": (0.5, 0.0, 0.0),
     }
     table = {t["name"]: {} for t in terms}
@@ -159,6 +167,22 @@ def check_rewards(env, out: dict) -> None:
     command[:] = saved
     out["reward_terms"] = terms
     out["reward_command_probe"] = table
+    if "hip_abduction_yaw" in rm.active_terms:
+        hcfg = rm.get_term_cfg("hip_abduction_yaw")
+        robot = env.scene[hcfg.params["asset_cfg"].name]
+        sensor = env.scene.sensors[hcfg.params["sensor_cfg"].name]
+        j_ids = hcfg.params["asset_cfg"].joint_ids
+        b_ids = hcfg.params["sensor_cfg"].body_ids
+        resolved_joints = [robot.joint_names[i] for i in j_ids]
+        resolved_bodies = [sensor.body_names[i] for i in b_ids]
+        out["hip_abduction_yaw_binding"] = {
+            "joint_ids": list(j_ids),
+            "joint_names": resolved_joints,
+            "body_ids": list(b_ids),
+            "body_names": resolved_bodies,
+            "hip_signs_pos_wz": list(hcfg.params["hip_signs_pos_wz"]),
+        }
+        print(f"\nhip_abduction_yaw binding: joints={resolved_joints} ({list(j_ids)}) | bodies={resolved_bodies} ({list(b_ids)}) | signs={hcfg.params['hip_signs_pos_wz']}")
 
 
 def check_runtime(env, out: dict) -> None:
@@ -194,6 +218,7 @@ def check_runtime(env, out: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--task", default=TASK_ID)
     parser.add_argument("--out", required=True)
     parser.add_argument("--num_envs", type=int, default=64)
     add_launcher_args(parser)
@@ -201,12 +226,13 @@ def main() -> None:
     sys.argv = [sys.argv[0]] + hydra_args
     os.makedirs(args.out, exist_ok=True)
 
-    env_cfg, _ = resolve_task_config(TASK_ID, "rsl_rl_cfg_entry_point")
+    task_id = args.task
+    env_cfg, _ = resolve_task_config(task_id, "rsl_rl_cfg_entry_point")
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = 42
-    out: dict = {"task": TASK_ID}
+    out: dict = {"task": task_id}
     with launch_simulation(env_cfg, args):
-        env = gym.make(TASK_ID, cfg=env_cfg)
+        env = gym.make(task_id, cfg=env_cfg)
         raw = env.unwrapped
         with torch.inference_mode():
             env.reset()

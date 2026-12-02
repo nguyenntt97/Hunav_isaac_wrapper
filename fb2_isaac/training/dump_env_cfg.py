@@ -16,6 +16,7 @@ from isaaclab.utils.io import dump_yaml  # noqa: E402
 from isaaclab_tasks.utils import resolve_task_config  # noqa: E402
 
 from fb2_isaac.training.go2_flat_yaw import TASK_ID  # noqa: E402
+import fb2_isaac.training.go2_flat_yaw_g3  # noqa: E402, F401  (registers G3a / G3b tasks)
 
 
 def main() -> None:
