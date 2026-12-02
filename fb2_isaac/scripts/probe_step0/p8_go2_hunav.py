@@ -21,6 +21,13 @@ Commands:
   - combined walk + turn (vx 0.5 m/s, wz +0.4 rad/s)
   - wall contact at 0.3 m/s into a Mesh wall at x = 6.5 m
 
+Optional (config only, absent in probe_step0_g.yaml = part G behaviour):
+  - ``pass_criteria.max_four_feet_contact_fraction``: records which feet touch
+    the floor at every physics step and extends check 1 (in-place yaw) with
+    "all four feet in contact on less than this fraction of the steady-state
+    physics steps", no fall and no body-floor contact in both yaw trials.
+  - ``robot.policy_name``: policy label written to the JSON.
+
 Outputs:
   - ``<out>/p8_go2_hunav.json`` (all metrics, pass/fail checks, true render
     timestamps, per-frame displacement, unwrapped heading change, contact pairs)
@@ -448,6 +455,39 @@ def _compute_frame_displacement_metrics(
     }
 
 
+def _compute_feet_contact_metrics(
+    samples: List[Dict[str, Any]],
+    feet_order: Sequence[str],
+    steady_after_s: float,
+    steady_end_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Share of physics steps / rendered frames with all four feet on the floor (opt-in metric)."""
+
+    def _stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not rows:
+            return {"n": 0, "four_feet_fraction": None, "per_foot_contact_fraction": None}
+        c = np.array([r["feet_contact"] for r in rows], dtype=bool)
+        return {
+            "n": int(c.shape[0]),
+            "four_feet_fraction": float(np.mean(c.all(axis=1))),
+            "per_foot_contact_fraction": {f: float(v) for f, v in zip(feet_order, c.mean(axis=0))},
+        }
+
+    steady = [
+        s
+        for s in samples
+        if s["t"] >= float(steady_after_s) and (steady_end_s is None or s["t"] <= float(steady_end_s))
+    ]
+    return {
+        "feet_order": list(feet_order),
+        "steady_physics_steps": _stats(steady),
+        "steady_rendered_frames": _stats([s for s in steady if s.get("rendered", False)]),
+        "all_physics_steps": _stats(samples),
+        # one character per physics step and foot (1 = in contact), e.g. "1111 0110 ..."
+        "contact_pattern": " ".join("".join("1" if v else "0" for v in s["feet_contact"]) for s in samples),
+    }
+
+
 def _tracking_pct(measured: Optional[float], commanded: float) -> Optional[float]:
     if measured is None or abs(commanded) < 1e-9:
         return None
@@ -506,6 +546,33 @@ def _evaluate_pass_fail(
         and (-yn_dh) >= min_yaw_deg
     )
 
+    c1_extra: Dict[str, Any] = {}
+    c1_rule = f"yaw_pos/neg >= {min_yaw_pct:.0f}% of +-0.6 rad/s AND |heading_change| >= {min_yaw_deg:.0f} deg"
+    max_four = criteria.get("max_four_feet_contact_fraction")
+    if max_four is not None:
+        max_four = float(max_four)
+        four = {
+            k: t.get("feet_contact", {}).get("steady_physics_steps", {}).get("four_feet_fraction")
+            for k, t in (("yaw_pos", yp), ("yaw_neg", yn))
+        }
+        four_frames = {
+            k: t.get("feet_contact", {}).get("steady_rendered_frames", {}).get("four_feet_fraction")
+            for k, t in (("yaw_pos", yp), ("yaw_neg", yn))
+        }
+        stepping = all(v is not None and v < max_four for v in four.values())
+        clean = all((not t.get("fell", True)) and int(t.get("body_floor_contacts", 1)) == 0 for t in (yp, yn))
+        c1_pass = c1_pass and stepping and clean
+        c1_rule += (
+            f" AND four-feet-contact fraction of the steady physics steps < {max_four:.2f}"
+            " AND 0 falls AND 0 body-floor contacts (both trials)"
+        )
+        c1_extra = {
+            "four_feet_contact_fraction_steady_steps": four,
+            "four_feet_contact_fraction_steady_frames": four_frames,
+            "stepping_ok": stepping,
+            "no_fall_no_body_floor": clean,
+        }
+
     # Check 2: straight 0.3 m/s with 0 body-floor contacts
     s03 = trials.get("straight_0p3", {})
     s03_bf = s03.get("body_floor_contacts")
@@ -553,11 +620,12 @@ def _evaluate_pass_fail(
     checks = {
         "check_1_inplace_yaw": {
             "pass": bool(c1_pass),
-            "rule": f"yaw_pos/neg >= {min_yaw_pct:.0f}% of +-0.6 rad/s AND |heading_change| >= {min_yaw_deg:.0f} deg",
+            "rule": c1_rule,
             "yaw_pos_tracking_pct": yp_pct,
             "yaw_neg_tracking_pct": yn_pct,
             "yaw_pos_heading_change_deg": yp_dh,
             "yaw_neg_heading_change_deg": yn_dh,
+            **c1_extra,
         },
         "check_2_straight_0p3_zero_body_floor": {
             "pass": bool(c2_pass),
@@ -691,7 +759,7 @@ def main() -> int:
             apply_startup_materials=bool(robot_cfg.get("apply_startup_materials", True)),
             camera_cfg=cam_cfg,
             expected_sha256=robot_cfg.get("expected_policy_sha256"),
-            policy_name="go2_flat_terrain_hunav",
+            policy_name=str(robot_cfg.get("policy_name", "go2_flat_terrain_hunav")),
         )
         robot.spawn(stage=stage)
 
@@ -727,15 +795,22 @@ def main() -> int:
 
         robot.register_physics_callback()
 
+        record_feet = cfg["pass_criteria"].get("max_four_feet_contact_fraction") is not None
+        feet_order = ("FL_foot", "FR_foot", "RL_foot", "RR_foot")
+
         def _poll_contacts(dt: float, t_now: float, state: Dict[str, Any]) -> int:
             fm = _to_numpy(rp_contacts.get_contact_force_matrix(dt=dt))
             wall_norms = np.linalg.norm(fm[:, 0, :], axis=-1)
             floor_norms = np.linalg.norm(fm[:, 1, :], axis=-1)
 
             body_floor_step = 0
+            if record_feet:
+                state["feet_contact_step"] = [False] * len(feet_order)
             for idx, link_path in enumerate(rp_contacts.prim_paths):
                 wf = float(wall_norms[idx])
                 ff = float(floor_norms[idx])
+                if record_feet and link_path.rsplit("/", 1)[-1] in feet_order:
+                    state["feet_contact_step"][feet_order.index(link_path.rsplit("/", 1)[-1])] = ff > 0.5
                 if ff > 0.5:
                     if _is_body_link(link_path):
                         state["body_floor_events"] += 1
@@ -903,6 +978,8 @@ def main() -> int:
                             "body_floor_contacts": body_floor_step,
                         }
                     )
+                    if record_feet:
+                        samples[-1]["feet_contact"] = list(c_state["feet_contact_step"])
 
                     if is_render:
                         render_times_s.append(t_now)
@@ -1101,6 +1178,13 @@ def main() -> int:
                 "wz": _tracking_pct(metrics["wz_body_radps"]["mean"], float(cmd[2])),
             }
             metrics["heading"] = heading
+            if record_feet:
+                metrics["feet_contact"] = _compute_feet_contact_metrics(
+                    raw["samples"],
+                    feet_order,
+                    steady_after_s=float(trial["steady_after_s"]),
+                    steady_end_s=float(trial["cruise_s"]) if ttype == "sudden_stop" else None,
+                )
             metrics["frame_displacement"] = fdisp
             metrics["settle_stats"] = raw["settle_stats"]
             metrics["physics_hz"] = raw["physics_hz"]
