@@ -41,8 +41,7 @@ def panels(scalars, tags, title, path, ncols=3):
         ax.plot(steps, values, color=SERIES, lw=0.7, alpha=0.28)
         ax.plot(steps, smooth(values), color=SERIES, lw=2)
         ax.set_title(tag, fontsize=9, color=INK, loc="left")
-        ax.annotate(f"final {values[-1]:.4g}", (0.98, 0.04), xycoords="axes fraction", ha="right", fontsize=8,
-                    color=MUTED)
+        ax.set_title(f"final {values[-1]:.4g}", fontsize=8, color=MUTED, loc="right")
         ax.grid(color=GRID, lw=0.6)
         ax.tick_params(colors=MUTED, labelsize=8)
         for side in ("top", "right"):
@@ -55,7 +54,7 @@ def panels(scalars, tags, title, path, ncols=3):
         ax.set_xlabel("PPO iteration", fontsize=8, color=MUTED)
     fig.suptitle(f"{title}  (thin = raw, thick = mean of the last {SMOOTH} iterations)", fontsize=11, color=INK,
                  x=0.01, ha="left")
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
     fig.savefig(path, dpi=130, facecolor=SURFACE)
     print(f"wrote {path} ({len(tags)} panels)")
 
