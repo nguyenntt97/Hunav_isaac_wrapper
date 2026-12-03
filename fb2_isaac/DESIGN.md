@@ -252,6 +252,36 @@ fb2_isaac/
     from the ones of the external checkpoint (`base_height_l2` -30 with target 0.40 m is new, `action_rate_l2` is halved);
     `feet_air_time` is (air time - 0.5 s) per touchdown and therefore a penalty for every swing shorter than 0.5 s; the P8
     floor and robot materials average their friction (0.9 / 0.8) while training multiplies it (0.8 / 0.6).
+  - **G3 (flat-terrain Go2 with HuNav-aligned config, capped `feet_air_time`, and swing-gated hip abduction yaw term,
+    2026-12-02): G3a FAIL 3 / 7, G3b FAIL 5 / 7** (`training/go2_flat_yaw_g3/`, `policies/go2_flat_yaw_g3{a,b}/`,
+    `configs/probe_g3{a,b}.yaml`, matched `multiply` floor friction `0.8 / 0.6`, opt-in `--log-joints`). G3a (no hip
+    term) collapsed into a crouching shuffle (`0.196 m` min height, `0` lift-offs, `2` falls). G3b (with swing-gated,
+    sign-aligned, capped hip abduction yaw reward) eliminated all falls and body-floor contacts across all 10 trials
+    under both friction modes (`0 / 0`), restored upright 4-foot trotting (`0.360 m`, `9/9/10/9` lift-offs, camera
+    pitch/roll std `0.362° / 0.461°`), and passed every stepping & tracking criterion on `yaw_neg_0p6` (`99.8 %`,
+    `-204.0°`, `6/6/6/6` lift-offs); only `yaw_pos_0p6` (`92.9 %`, `+189.7°`, `FL` planted `0/6/6/6`), the Step 1 hip
+    ROM gate (`16.5° / 15.2°` vs `21.65°`), and `straight_0p5` hip RMS velocity (`1.120` vs `1.008 rad/s`) remained
+    below the 7-check bar.
+  - **G4 (off-the-shelf Go2 locomotion policy evaluation & selection, 2026-12-03): `go2_flat_yaw_g3b` SELECTED as the
+    simulator's Go2 policy.** Added opt-in per-policy adapters (`backends/policy_adapters.py`, opt-in `policy_adapter`
+    kwarg in `backends/robot_go2.py`; default `RobotPolicyRunner` path unchanged), external checkpoint downloader
+    (`scripts/download_external_policies.py`), 5 s standing sanity check (`scripts/probe_step0/p8_sanity_stand.py`),
+    unit tests (`tests/test_policy_adapters.py`, 7/7 pass), and configs `configs/probe_g4_{isaaclab_flat,isaaclab_rough,himloco}.yaml`.
+    Evaluated three off-the-shelf policies under their own training interfaces (all 3 passed 5 s standing sanity with 0
+    falls) on the 10-trial P8 / G3 benchmark (`multiply` primary, `default` secondary):
+    - **A1** (Isaac Lab 3.0 `Isaac-Velocity-Flat-UnitreeGo2`, PhysX, `iter=299`, 48-obs): 3 / 7 (`multiply`), 0 / 7
+      (`default`), ineligible (3 falls / 4,109 body-floor contacts; stalls on both in-place yaw trials `+39.1° / -36.1°`).
+    - **A2** (Isaac Lab 3.0 `Isaac-Velocity-Rough-UnitreeGo2`, PhysX, `iter=1499`, 235-obs with exact flat-floor
+      `height_scan = clip(base_z - floor_z - 0.5, -1, 1)`): 6 / 7 (`multiply`), 5 / 7 (`default`), 0 falls / 0 body-floor
+      contacts and clean walking/strafing, but ineligible on pure in-place yaw (`yaw_pos` `44.0 %` / `+117.2°` with
+      `0/1/0/1` lift-offs; `yaw_neg` stalled at `0.8 %` / `-51.9°`, `0/0/0/0` lift-offs).
+    - **B** (HIMLoco Go2 from `fan-ziqi/rl_sar` `policy/go2/himloco`, 45×6=270 newest-first history, `FL/FR/RL/RR`
+      order, `kp=40, kd=1, tau_lim=33.5 Nm` explicit PD clamp): 4 / 7 (`multiply` and `default`), 0 falls / 0 body-floor
+      contacts and accurate straight walking (`100.8 / 97.0 / 98.7 %` at `z=0.271–0.289 m`), but ineligible on pure
+      in-place yaw (`yaw_pos` `1.8 %` / `+18.7°`, `yaw_neg` `0.6 %` / `-25.2°`, `0` lift-offs).
+    - **Selection outcome:** `go2_flat_yaw_g3b` is the only candidate passing the pre-declared eligibility gate (`0`
+      falls, `0` body-floor contacts, both in-place yaw directions `>= 70 %` and `>= 90°`) and therefore remains the
+      simulator's default Go2 policy under `multiply` floor friction (`0.8 / 0.6`).
   - The part G re-run with the edited P8 script is bit-identical in all telemetry (35,879 fields; only paths, time
     stamps and video file sizes differ), so the opt-in foot-contact clause does not change the default behaviour.
   - Isaac Lab 3.0 integration notes: `IsaacLab 3.0.0` + `isaacsim 6.2.0.0` + Python 3.12 in their own venv; its exported
@@ -277,16 +307,26 @@ fb2_isaac/
 - FB2 code and scene data: MIT (keep the notice in `THIRD_PARTY_LICENSES/` when code is adapted).
 - This repo: MIT (`src/package.xml`).
 - Isaac Lab: BSD-3-Clause (Copyright (c) 2022-2026, The Isaac Lab Project Developers). Not vendored; `training/` imports
-  it. `training/go2_flat_yaw/mdp.py` adapts one reward function (`feet_air_time`) and keeps the copyright notice.
-- NVIDIA USD assets (characters, environments, Go2): NVIDIA Isaac Sim Additional Software and Materials License:
-  never commit `.usd` assets; load them from the asset root at run time.
+  it. `training/go2_flat_yaw/mdp.py` and `training/go2_flat_yaw_g3/mdp.py` adapt reward functions and keep the copyright
+  notice.
+- NVIDIA USD assets (characters, environments, Go2) and Isaac Lab Nucleus pretrained checkpoints (`Isaac-Velocity-{Flat,Rough}-UnitreeGo2_physx_none_rsl_rl.pt`):
+  NVIDIA Omniverse / Isaac Sim Additional Software and Materials License. Never commit `.usd` assets or pretrained `.pt`
+  binaries; load assets from the asset root and download pretrained checkpoints at run time via
+  `scripts/download_external_policies.py`.
+- `fan-ziqi/rl_sar` deployment code & Go2/HIMLoco YAML configs (`policy/go2/base.yaml`, `policy/go2/himloco/config.yaml`):
+  Apache-2.0 (Copyright (c) 2024-2025 Ziqi Fan). Not vendored; downloaded at run time via
+  `scripts/download_external_policies.py`.
+- HIMLoco (`Sage-PhysicalAI/HIMLoco`, formerly `OpenRobotLab/HIMLoco`; Go2 checkpoint `himloco.pt` distributed via
+  `rl_sar`): **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)**
+  (Copyright (c) 2024 Junfeng Long, Zirui Wang). Non-commercial academic research use only; never committed to this
+  public MIT repository (downloaded at run time via `scripts/download_external_policies.py`).
 - FB2 third-party baselines (OA-VAT and TrackVLA without licence, KPR Hippocratic 3.0, YOLO AGPL, ...): never vendored;
   run from an external checkout.
 
 ## 9. Open questions
-1. Go2 policy: the external flat-terrain checkpoint fails pure in-place yaw (Step 0 G); the first own policy with in-place
-   yaw commands fails too (§7, G2: it falls in one of the two yaw directions). Open: which rewards / friction setting to use
-   next, or a creep-speed workaround.
+1. Go2 policy: resolved in G4 (`go2_flat_yaw_g3b` selected under `multiply` floor friction `0.8 / 0.6` as the only
+   candidate passing the in-place yaw eligibility gate; note its remaining minor trade-off of slow `straight_0p3`
+   `~0.09 m/s` and planted `FL` foot during `yaw_pos_0p6`).
 2. Character turns: whole-body snaps of 10-28 cm at lane-end turns with behavior.core (Step 0 P5); whether a softer
    turn command (earlier direction change, `idle(facing)` before reversing) removes them is untested.
 3. Annotator latency: pairing of images / masks with the poses they were rendered from (Step 0 P5; Step 4 check).
