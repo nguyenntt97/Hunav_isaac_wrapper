@@ -456,7 +456,7 @@ class Go2RobotBackend:
     def __init__(
         self,
         *,
-        policy_source_dir: str,
+        policy_source_dir: Optional[str] = None,
         runtime_dir: Optional[str] = None,
         prim_path: str = "/World/Go2",
         usd_path: Optional[str] = None,
@@ -466,11 +466,36 @@ class Go2RobotBackend:
         deinstance: bool = True,
         apply_startup_materials: bool = True,
         camera_cfg: Optional[Dict[str, Any]] = None,
-        command_limits: Sequence[Tuple[float, float]] = DEFAULT_COMMAND_LIMITS,
+        command_limits: Optional[Sequence[Tuple[float, float]]] = None,
         expected_sha256: Optional[str] = EXPECTED_HUNAV_POLICY_SHA256,
         policy_name: str = "go2_flat_terrain_external",
+        policy_adapter: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.policy_source_dir = os.path.abspath(policy_source_dir)
+        self.policy_adapter_dict = dict(policy_adapter) if policy_adapter is not None else None
+        self._adapter_cfg: Any = None
+        self._adapter_ctrl: Any = None
+        self._adapter_articulation: Any = None
+        self._adapter_tick: int = 0
+        self._adapter_dof_friction_applied: Optional[bool] = None
+
+        if self.policy_adapter_dict is not None:
+            from fb2_isaac.backends.policy_adapters import PolicyAdapterConfig, PolicyAdapterController
+
+            self._adapter_cfg = PolicyAdapterConfig.from_dict(self.policy_adapter_dict)
+            self._adapter_ctrl = PolicyAdapterController(self._adapter_cfg, device="cuda")
+            self.policy_source_dir = os.path.dirname(self._adapter_cfg.model_path)
+            resolved_cmd_limits = (
+                command_limits if command_limits is not None else self._adapter_cfg.command_limits
+            )
+            policy_name = str(policy_name or self._adapter_cfg.name)
+        else:
+            if policy_source_dir is None:
+                raise ValueError("policy_source_dir is required when policy_adapter is not set")
+            self.policy_source_dir = os.path.abspath(policy_source_dir)
+            resolved_cmd_limits = (
+                command_limits if command_limits is not None else DEFAULT_COMMAND_LIMITS
+            )
+
         self._owns_runtime_dir = runtime_dir is None
         self.runtime_dir = (
             os.path.abspath(runtime_dir)
@@ -485,7 +510,7 @@ class Go2RobotBackend:
         self.deinstance = bool(deinstance)
         self.apply_startup_materials = bool(apply_startup_materials)
         self.camera_cfg = dict(camera_cfg) if camera_cfg is not None else None
-        self.command_limits = tuple((float(lo), float(hi)) for lo, hi in command_limits)
+        self.command_limits = tuple((float(lo), float(hi)) for lo, hi in resolved_cmd_limits)
         self.expected_sha256 = expected_sha256
         self.policy_name = str(policy_name)
 
@@ -534,6 +559,8 @@ class Go2RobotBackend:
 
     @property
     def articulation(self) -> Any:
+        if self._adapter_ctrl is not None:
+            return self._adapter_articulation
         return self.runner.articulation if self.runner is not None else None
 
     @property
@@ -546,15 +573,93 @@ class Go2RobotBackend:
 
     @property
     def physics_dt(self) -> float:
+        if self._adapter_cfg is not None:
+            return float(self._adapter_cfg.physics_dt)
         return float(self.runner.physics_dt)
 
     @property
     def decimation(self) -> int:
+        if self._adapter_cfg is not None:
+            return int(self._adapter_cfg.decimation)
         return int(self.runner.decimation)
 
     @property
     def mount_local_xyz(self) -> np.ndarray:
         return self._mount_local_xyz.copy()
+
+    def _spawn_with_adapter(self, stage: Any) -> Any:
+        """Opt-in spawn path for external policies with custom training interfaces."""
+        from isaacsim.core.experimental.prims import Articulation
+        from isaacsim.robot.policy.examples.env_config import SpawnProps
+        from isaacsim.robot.policy.examples.usd_props import spawn_policy_robot
+        from pxr import UsdPhysics, UsdShade
+
+        cfg = self._adapter_cfg
+        spawn_props = SpawnProps(
+            rigid_body_props={
+                "disable_gravity": False,
+                "linear_damping": 0.0,
+                "angular_damping": 0.0,
+                "max_linear_velocity": 1000.0,
+                "max_angular_velocity": 1000.0,
+                "max_depenetration_velocity": 1.0,
+                "retain_accelerations": False,
+            },
+            joint_drive_props={"ensure_drives_exist": True},
+            articulation_props={
+                "enabled_self_collisions": bool(cfg.enabled_self_collisions),
+                "solver_position_iteration_count": int(cfg.solver_position_iteration_count),
+                "solver_velocity_iteration_count": int(cfg.solver_velocity_iteration_count),
+            },
+        )
+        spawn_policy_robot(self.prim_path, self.usd_path, spawn_props, {})
+        articulation = Articulation(self.prim_path)
+        self._adapter_articulation = articulation
+
+        if self.deinstance:
+            self.deinstanced_prims = _deinstance_prim(stage, self.prim_path)
+
+        if self.apply_startup_materials:
+            mat_path = f"{self.prim_path}/PolicyMaterials/robot_material"
+            mat = UsdShade.Material.Define(stage, mat_path)
+            pmat = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
+            pmat.CreateStaticFrictionAttr().Set(float(cfg.robot_static_friction))
+            pmat.CreateDynamicFrictionAttr().Set(float(cfg.robot_dynamic_friction))
+            pmat.CreateRestitutionAttr().Set(float(cfg.robot_restitution))
+            robot_prim = stage.GetPrimAtPath(self.prim_path)
+            UsdShade.MaterialBindingAPI.Apply(robot_prim).Bind(
+                mat,
+                bindingStrength=UsdShade.Tokens.strongerThanDescendants,
+                materialPurpose="physics",
+            )
+            self.startup_material_entities = ["robot"]
+
+        export_jit = (
+            os.path.join(self.runtime_dir, f"{cfg.name}_actor_jit.pt")
+            if cfg.model_format == "rsl_rl_checkpoint"
+            else None
+        )
+        meta = self._adapter_ctrl.load_model(export_jit_path=export_jit)
+        self.artifact_info = {
+            "source_dir": os.path.dirname(cfg.model_path),
+            "runtime_dir": self.runtime_dir,
+            "policy_path": cfg.model_path,
+            "env_config_path": None,
+            "model_sha256": meta["model_sha256"],
+            "model_format": meta["model_format"],
+            "size_bytes": meta["size_bytes"],
+        }
+        if "layer_dims" in meta:
+            self.artifact_info["layer_dims"] = meta["layer_dims"]
+        if "checkpoint_iter" in meta:
+            self.artifact_info["checkpoint_iter"] = meta["checkpoint_iter"]
+
+        self.base_prim_path = _find_go2_base_prim(stage, self.prim_path)
+        if self.camera_cfg is not None:
+            self.mounted_cam_path = self._define_mounted_camera(
+                stage, self.base_prim_path, self.camera_cfg, float(self._mount_local_xyz[2])
+            )
+        return articulation
 
     def spawn(self, stage: Any = None) -> Any:
         """Copy policy artifacts, spawn the Go2 articulation, and attach camera."""
@@ -566,8 +671,6 @@ class Go2RobotBackend:
         if not ext_mgr.is_extension_enabled("isaacsim.robot.policy.examples"):
             ext_mgr.set_extension_enabled_immediate("isaacsim.robot.policy.examples", True)
 
-        from isaacsim.robot.policy.examples.runtime import RobotPolicyRunner
-
         if stage is None:
             stage = omni.usd.get_context().get_stage()
 
@@ -576,6 +679,11 @@ class Go2RobotBackend:
             if not assets_root:
                 raise RuntimeError("get_assets_root_path() returned empty/None")
             self.usd_path = f"{assets_root.rstrip('/')}/{self.usd_rel_path}"
+
+        if self._adapter_ctrl is not None:
+            return self._spawn_with_adapter(stage)
+
+        from isaacsim.robot.policy.examples.runtime import RobotPolicyRunner
 
         self.artifact_info = copy_policy_artifacts(
             self.policy_source_dir,
@@ -790,8 +898,145 @@ class Go2RobotBackend:
         except Exception:
             self._gains_after_init = None
 
+    def _read_adapter_obs_inputs(self) -> Dict[str, Any]:
+        art = self._adapter_articulation
+        pos_w, quat_w = art.get_world_poses()
+        lin_w, ang_w = art.get_velocities()
+        base_pos = _to_numpy(pos_w)[0].astype(np.float64)
+        base_quat = _to_numpy(quat_w)[0].astype(np.float64)
+        vel_body = world_vec_to_body(_to_numpy(lin_w)[0].astype(np.float64), base_quat)
+        ang_body = world_vec_to_body(_to_numpy(ang_w)[0].astype(np.float64), base_quat)
+        proj_grav = world_vec_to_body(np.array([0.0, 0.0, -1.0], dtype=np.float64), base_quat)
+        q_physx = _to_numpy(art.get_dof_positions())[0].astype(np.float64)
+        qd_physx = _to_numpy(art.get_dof_velocities())[0].astype(np.float64)
+        return {
+            "base_pos_w": base_pos,
+            "base_lin_vel_b": vel_body,
+            "base_ang_vel_b": ang_body,
+            "projected_gravity_b": proj_grav,
+            "q_physx": q_physx,
+            "qd_physx": qd_physx,
+        }
+
+    def _apply_adapter_torque(self, _dt: float = 0.0, _ctx: Any = None) -> None:
+        if (
+            self._failed
+            or not self._ready
+            or self._adapter_ctrl is None
+            or self._adapter_articulation is None
+        ):
+            return
+        art = self._adapter_articulation
+        if not art.is_physics_tensor_entity_valid():
+            return
+        q_physx = _to_numpy(art.get_dof_positions())[0].astype(np.float64)
+        qd_physx = _to_numpy(art.get_dof_velocities())[0].astype(np.float64)
+        tau = self._adapter_ctrl.compute_torque(q_physx, qd_physx).astype(np.float32)
+        art.set_dof_efforts(tau.reshape(1, -1))
+
+    def _initialize_adapter_runtime(self) -> None:
+        from isaacsim.core.simulation_manager import SimulationEvent, SimulationManager
+        from omni.physics.core import get_physics_simulation_interface
+
+        art = self._adapter_articulation
+        cfg = self._adapter_cfg
+        ctrl = self._adapter_ctrl
+
+        dof_names = tuple(str(n) for n in art.dof_names)
+        if dof_names != GO2_PHYSX_JOINT_NAMES:
+            raise RuntimeError(
+                f"Go2 articulation DOF order mismatch: got {dof_names}, "
+                f"expected {GO2_PHYSX_JOINT_NAMES}"
+            )
+        self._dof_names_verified = list(dof_names)
+
+        art.set_dof_drive_types("force")
+        get_physics_simulation_interface().flush_changes()
+        art.switch_dof_control_mode("effort")
+
+        n = len(dof_names)
+        art.set_dof_armatures([float(cfg.armature)] * n)
+        try:
+            art.set_dof_friction_properties(
+                static_frictions=[float(cfg.joint_friction)] * n,
+                dynamic_frictions=[float(cfg.joint_friction)] * n,
+                viscous_frictions=[0.0] * n,
+            )
+            self._adapter_dof_friction_applied = True
+        except Exception:
+            self._adapter_dof_friction_applied = False
+
+        art.set_dof_gains(stiffnesses=[0.0] * n, dampings=[0.0] * n)
+        art.set_dof_max_efforts([float(v) for v in ctrl.effort_limit_physx])
+        get_physics_simulation_interface().flush_changes()
+        art.set_dof_max_velocities([float(v) for v in ctrl.velocity_limit_physx])
+
+        default_q_list = [float(v) for v in ctrl.default_dof_pos_physx]
+        art.set_default_state(
+            positions=[list(self._target_start_pos)],
+            orientations=[list(self._target_start_quat)],
+            linear_velocities=[[0.0, 0.0, 0.0]],
+            angular_velocities=[[0.0, 0.0, 0.0]],
+            dof_positions=[default_q_list],
+            dof_velocities=[[0.0] * n],
+        )
+        art.reset_to_default_state()
+
+        sim_view = SimulationManager.get_physics_simulation_view()
+        if sim_view is not None:
+            try:
+                sim_view.update_articulations_kinematic()
+            except Exception:
+                pass
+
+        obs_inputs = self._read_adapter_obs_inputs()
+        ctrl.reset(command_b=self._cmd, **obs_inputs)
+        ctrl.compute_action(command_b=self._cmd, **obs_inputs)
+        self._adapter_tick = 1
+        self._actuator_mode = f"adapter_explicit_{cfg.actuator_mode}"
+
+        if self._pre_cb_id is None:
+            self._pre_cb_id = SimulationManager.register_callback(
+                self._apply_adapter_torque,
+                event=SimulationEvent.PHYSICS_PRE_STEP,
+            )
+
+        try:
+            stiff, damp = art.get_dof_gains()
+            self._gains_after_init = {
+                "stiffness": [float(v) for v in _to_numpy(stiff).reshape(-1)],
+                "damping": [float(v) for v in _to_numpy(damp).reshape(-1)],
+            }
+        except Exception:
+            self._gains_after_init = None
+
+    def _on_physics_step_adapter(self, dt: float) -> None:
+        del dt
+        art = self._adapter_articulation
+        if self._failed or art is None:
+            return
+        if not art.is_physics_tensor_entity_valid():
+            self._ready = False
+        try:
+            if not self._ready:
+                self._initialize_adapter_runtime()
+                self._ready = True
+            else:
+                if self._adapter_tick % self._adapter_cfg.decimation == 0:
+                    obs_inputs = self._read_adapter_obs_inputs()
+                    self._adapter_ctrl.compute_action(command_b=self._cmd, **obs_inputs)
+                self._adapter_tick += 1
+            self._physics_steps += 1
+        except Exception as exc:
+            self._failed = True
+            self._error = traceback.format_exc()
+            print(f"[robot_go2] ERROR in adapter physics callback: {exc}", flush=True)
+
     def on_physics_step(self, dt: float, _context: Any = None) -> None:
         """Advance the Go2 locomotion policy by one physics step."""
+        if self._adapter_ctrl is not None:
+            self._on_physics_step_adapter(dt)
+            return
         if self._failed or self.runner is None or self.runner.articulation is None:
             return
         if not self.runner.articulation.is_physics_tensor_entity_valid():
@@ -825,7 +1070,7 @@ class Go2RobotBackend:
 
     def state(self) -> Dict[str, Any]:
         """Read current robot base pose, velocities, and mounted camera world pose."""
-        art = self.runner.articulation
+        art = self.articulation
         pos_w, quat_w = art.get_world_poses()
         lin_w, ang_w = art.get_velocities()
         base_pos = _to_numpy(pos_w)[0].astype(np.float64)
@@ -859,7 +1104,7 @@ class Go2RobotBackend:
 
     def joint_state(self) -> Dict[str, Any]:
         """Read current 12-DOF joint positions [rad] and velocities [rad/s] in PhysX DOF order."""
-        art = self.runner.articulation
+        art = self.articulation
         q = _to_numpy(art.get_dof_positions())[0].astype(np.float64)
         qd = _to_numpy(art.get_dof_velocities())[0].astype(np.float64)
         return {
@@ -870,6 +1115,48 @@ class Go2RobotBackend:
 
     def actuator_diagnostics(self) -> Dict[str, Any]:
         """Return verified runtime metadata for policy and explicit DCMotor actuation."""
+        if self._adapter_ctrl is not None:
+            cfg = self._adapter_cfg
+            ctrl = self._adapter_ctrl
+            return {
+                "policy_runner_class": "fb2_isaac.backends.policy_adapters.PolicyAdapterController",
+                "policy_spec_name": self.policy_name,
+                "usd_path": self.usd_path,
+                "artifact": dict(self.artifact_info) if self.artifact_info is not None else None,
+                "engine": "physx",
+                "physics_dt": self.physics_dt,
+                "decimation": self.decimation,
+                "action_scale": [float(v) for v in ctrl.action_scale_policy],
+                "policy_joint_names": list(cfg.policy_joint_names),
+                "policy_to_physx_indices": [int(v) for v in ctrl.policy_to_physx],
+                "single_obs_dim": int(ctrl.single_obs_dim),
+                "history_length": int(cfg.history_length),
+                "history_order": cfg.history_order,
+                "history_prefill": cfg.history_prefill,
+                "total_obs_dim": int(ctrl.total_obs_dim),
+                "dof_names_verified": self._dof_names_verified,
+                "actuator_mode": self._actuator_mode,
+                "native_actuators_present": False,
+                "native_actuated_dof_indices": None,
+                "native_actuator_count": 0,
+                "env_actuator_specs": [
+                    {
+                        "class_name": cfg.actuator_mode,
+                        "n_joints": 12,
+                        "stiffness_physx": [float(v) for v in ctrl.kp_physx],
+                        "damping_physx": [float(v) for v in ctrl.kd_physx],
+                        "effort_limit_physx": [float(v) for v in ctrl.effort_limit_physx],
+                        "velocity_limit_physx": [float(v) for v in ctrl.velocity_limit_physx],
+                        "saturation_effort_physx": [float(v) for v in ctrl.saturation_effort_physx],
+                        "armature": float(cfg.armature),
+                        "joint_friction": float(cfg.joint_friction),
+                        "dof_friction_applied": self._adapter_dof_friction_applied,
+                    }
+                ],
+                "physx_implicit_gains_after_init": self._gains_after_init,
+                "deinstanced_prims": self.deinstanced_prims,
+                "startup_material_entities": list(self.startup_material_entities),
+            }
         actuators = getattr(self.runner, "_actuators", None) if self.runner is not None else None
         specs = (
             self.runner.env_config.actuator_model_specs(GO2_PHYSX_JOINT_NAMES)

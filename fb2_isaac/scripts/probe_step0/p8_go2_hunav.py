@@ -877,7 +877,12 @@ def main() -> int:
         cam_cfg = cfg["camera"]
         ext_cfg = cfg["external_camera"]
 
-        policy_source_dir = os.path.join(_REPO_ROOT, robot_cfg["policy_source_rel_dir"])
+        policy_adapter_cfg = robot_cfg.get("policy_adapter")
+        policy_source_dir = (
+            os.path.join(_REPO_ROOT, robot_cfg["policy_source_rel_dir"])
+            if robot_cfg.get("policy_source_rel_dir")
+            else None
+        )
         go2_usd_url = f"{assets_root.rstrip('/')}/{robot_cfg['usd_rel_path']}"
         spawn_pos = [float(x) for x in robot_cfg["spawn_pos"]]
         spawn_quat = [float(x) for x in robot_cfg["spawn_quat_wxyz"]]
@@ -894,6 +899,7 @@ def main() -> int:
             camera_cfg=cam_cfg,
             expected_sha256=robot_cfg.get("expected_policy_sha256"),
             policy_name=str(robot_cfg.get("policy_name", "go2_flat_terrain_hunav")),
+            policy_adapter=policy_adapter_cfg,
         )
         robot.spawn(stage=stage)
 
