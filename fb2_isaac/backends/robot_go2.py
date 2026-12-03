@@ -596,6 +596,7 @@ class Go2RobotBackend:
 
         cfg = self._adapter_cfg
         spawn_props = SpawnProps(
+            usd_path=self.usd_path,
             rigid_body_props={
                 "disable_gravity": False,
                 "linear_damping": 0.0,
