@@ -1,0 +1,160 @@
+# Follow-Bench 2.0 `corner` indoor scene configuration (Step 2).
+# Generic scene-builder and static-map configuration.
+
+scene:
+  name: corner
+  env: indoor
+  origin_x_carla: 76.0
+  origin_y_carla: 45.0
+  y_flip: -1
+  wall_height_m: 3.5
+  floor_z_m: 0.0
+  floor_cell_m: 1.0
+  floor_margin_m: 1.5
+  ceiling_thickness_m: 0.25
+  wall_buffer_cells: 1   # 1 cell = 0.5 m outside roi_mask (never overlapping obstacle_raw)
+
+physics:
+  floor_static_friction: 0.8
+  floor_dynamic_friction: 0.6
+  floor_restitution: 0.0
+  floor_friction_combine_mode: multiply
+
+camera:
+  width: 640
+  height: 480
+  fx: 608.4176
+  fy: 608.2731
+  cx: 324.5126
+  cy: 250.7906
+  height_m: 0.43
+  pitch_up_deg: 9.67
+  roll_deg: 0.0
+  clip_near_m: 0.05
+  clip_far_m: 100.0
+
+materials:
+  uv_scale_m:
+    floor: 1.5
+    wall: 1.5
+    ceiling: 2.0
+    pillar: 1.2
+    furniture: 1.0
+  floor:
+    mdl:
+      - NVIDIA/Materials/vMaterials_2/Wood/Laminate_Oak.mdl
+      - NVIDIA/Materials/vMaterials_2/Wood/Wood_Tiles_Oak_Mountain.mdl
+    fallback_albedo: [0.46, 0.35, 0.24]
+    roughness: 0.85
+  wall:
+    mdl:
+      - NVIDIA/Materials/vMaterials_2/Masonry/Sandstone_Brick_Vintage.mdl
+      - NVIDIA/Materials/vMaterials_2/Plaster/Facade_Plaster_Rough.mdl
+    fallback_albedo: [0.60, 0.56, 0.50]
+    roughness: 0.90
+  baseboard:
+    mdl: []
+    fallback_albedo: [0.22, 0.22, 0.24]
+    roughness: 0.80
+  ceiling:
+    mdl:
+      - NVIDIA/Materials/vMaterials_2/Plaster/Facade_Plaster_Rough.mdl
+    fallback_albedo: [0.78, 0.78, 0.76]
+    roughness: 0.92
+  pillar:
+    mdl:
+      - NVIDIA/Materials/vMaterials_2/Masonry/Facade_Brick_Grey.mdl
+      - NVIDIA/Materials/vMaterials_2/Concrete/Concrete_Formwork.mdl
+    fallback_albedo: [0.44, 0.46, 0.49]
+    roughness: 0.88
+  wood_dark:
+    mdl:
+      - NVIDIA/Materials/vMaterials_2/Wood/Walnut_Planks.mdl
+    fallback_albedo: [0.35, 0.22, 0.14]
+    roughness: 0.75
+  metal_dark:
+    mdl: []
+    fallback_albedo: [0.18, 0.19, 0.20]
+    roughness: 0.55
+
+lighting:
+  preset: diffuse_bright
+  dome_intensity: 200.0
+  rect_light_spacing_m: 4.0
+  rect_light_z_m: 3.44
+  rect_light_size_xy_m: [1.2, 0.6]
+  rect_light_intensity: 1400.0
+  rect_light_color_temp_k: 4000.0
+
+props_b1b2:
+  # All coordinates in Isaac Sim right-handed Z-up world frame (origin=(76, 45), y_flip=-1).
+  # Pillars are snapped to exact 2x2 (1.0 x 1.0 m) grid-cell centers.
+  items:
+    - id: pillar_h_mid
+      kind: pillar
+      center_xy: [2.142196, 7.805756]
+      size_xyz: [0.80, 0.80, 3.50]
+    - id: pillar_corner
+      kind: pillar
+      center_xy: [13.642196, 6.305756]
+      size_xyz: [0.80, 0.80, 3.50]
+    - id: pillar_v_mid
+      kind: pillar
+      center_xy: [13.642196, -1.694244]
+      size_xyz: [0.80, 0.80, 3.50]
+    - id: table_h_north
+      kind: table
+      center_xy: [-8.500, 10.250]
+      size_xyz: [1.40, 0.70, 0.75]
+    - id: chair_h_1
+      kind: chair
+      center_xy: [-9.450, 10.250]
+      size_xyz: [0.45, 0.45, 0.85]
+      facing_yaw_deg: 0.0
+    - id: chair_h_2
+      kind: chair
+      center_xy: [-7.550, 10.250]
+      size_xyz: [0.45, 0.45, 0.85]
+      facing_yaw_deg: 180.0
+    - id: table_v_east
+      kind: table
+      center_xy: [16.950, 1.500]
+      size_xyz: [0.70, 1.40, 0.75]
+    - id: chair_v_1
+      kind: chair
+      center_xy: [16.950, 2.450]
+      size_xyz: [0.45, 0.45, 0.85]
+      facing_yaw_deg: -90.0
+    - id: chair_v_2
+      kind: chair
+      center_xy: [16.950, 0.550]
+      size_xyz: [0.45, 0.45, 0.85]
+      facing_yaw_deg: 90.0
+
+static_map:
+  voxel_size_m: 0.03
+  depth_min_m: 0.25
+  depth_max_m: 8.0
+  opacity_logit: 10.0
+  scale_m: 0.015
+  sweep_step_m: 1.0
+  oblique_step_m: 2.0
+  oblique_yaw_deg: 45.0
+  pillar_orbit_radius_m: 1.8
+  pillar_orbit_views: 8
+  table_orbit_views: 4
+
+novel_eval:
+  # 10 held-out test viewpoints (x_i, y_i, yaw_deg) NOT in the sweep trajectory,
+  # covering straight legs, blind corner, pillars, and table/chair bays.
+  viewpoints:
+    - {name: h_west_fwd,      x: -11.5, y: 8.4,  yaw_deg:   0.0}
+    - {name: h_table_north,   x:  -6.2, y: 8.0,  yaw_deg: 135.0}
+    - {name: h_pillar_east,   x:  -0.8, y: 8.6,  yaw_deg: -12.0}
+    - {name: h_pillar_west,   x:   5.2, y: 8.2,  yaw_deg: 185.0}
+    - {name: corner_approach, x:   9.2, y: 8.1,  yaw_deg: -22.0}
+    - {name: corner_pillar,   x:  15.3, y: 8.2,  yaw_deg: -130.0}
+    - {name: v_table_east,    x:  14.4, y: 3.6,  yaw_deg: -50.0}
+    - {name: v_pillar_north,  x:  15.1, y: 1.2,  yaw_deg: -115.0}
+    - {name: v_pillar_south,  x:  14.9, y: -4.6, yaw_deg:  110.0}
+    - {name: v_south_rev,     x:  14.6, y: -7.0, yaw_deg:   90.0}
