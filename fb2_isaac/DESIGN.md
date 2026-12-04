@@ -296,6 +296,18 @@ fb2_isaac/
   - Character height: use the union of the Mesh extents (1.607 m, equal to the skinned mesh). The bound of the character
     prim (1.73 m) includes the SkelRoot skeleton padding and reaches 12 cm below the floor.
 - Step 2: `corner` indoor build + static maps; check: zero intrusion into the ROI, flow anchors aligned < 1 cm.
+  - Built (`scenes/corner_builder.py`, `scripts/build_corner_step2.py --props none|b1b2|both --env indoor`,
+    `configs/corner_indoor.yaml`, `core/frames.py`, `core/static_map.py`, CPU tests
+    `tests/test_step2_frames_and_corner.py`): 27 wall boxes (3.5 m), ceiling, UV-mapped meshes, optional props
+    layer `/World/Props_B1B2` (3 pillars 0.80 m, 2 tables, 4 chairs) with `gridmap_roi_b1b2.npz` +
+    `props_footprint.json`; ground-truth depth-sweep 3 cm `.ply` maps (1.14 M / 1.18 M points). Both builds and
+    sweeps take ~30 s each on one GPU.
+  - Geometry, export, map schema, coverage (100 % in 0.15-2.0 m on 10 held-out views) and static rejection pass.
+  - Open: the closed corridor is strongly UNDER-EXPOSED with the `diffuse_bright` preset (mean luminance 3-8 / 255:
+    the ceiling blocks the dome light, the 12 rect panels at intensity 1400 are too weak, auto exposure is off), and
+    `Wood/Walnut_Planks.mdl` does not exist in the 6.2 assets (table tops / chair seats get an invalid material; the
+    builder's MDL fallback does not catch it because the create command reports success). Lighting / material fix =
+    a new, separately checked run.
 - Step 3: WalkerBackend + corner crowd (10 / 20 walkers, 60 s, deterministic seeds, no wall penetration).
 - Step 4: RobotBackend (physics Go2), collision, terminator, exporter; check: exported sequences load downstream,
   FB2 `metrics.py` runs on the logs.
