@@ -25,6 +25,7 @@ from isaaclab_rl.entrypoints import run_train_cli  # noqa: E402
 
 from fb2_isaac.training.go2_flat_yaw import TASK_ID  # noqa: E402  (registers G2 task)
 import fb2_isaac.training.go2_flat_yaw_g3  # noqa: E402, F401  (registers G3a / G3b tasks)
+import fb2_isaac.training.go2_flat_yaw_g3c  # noqa: E402, F401  (registers G3c / G3d tasks)
 
 
 def main() -> int:
