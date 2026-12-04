@@ -40,6 +40,7 @@ from fb2_isaac.core.static_map import (  # noqa: E402
 )
 from fb2_isaac.scenes.corner_builder import (  # noqa: E402
     build_corner_stage,
+    compute_ceiling_light_positions_isaac,
     compute_props_footprint_and_gridmap,
     compute_wall_boxes_isaac,
     count_wall_roi_encroachment,
@@ -160,27 +161,67 @@ def _render_topdown_png(
     log(f"[step2] saved top-down render -> {out_path}")
 
 
-def _try_bake_navmesh(log: Any) -> Dict[str, Any]:
-    """Optional non-blocking navmesh bake diagnostic for Step 3 readiness."""
+def _wait_stage_loaded(app: Any, ctx: Any, min_updates: int = 20, max_updates: int = 3000) -> int:
+    """Pump Kit updates until pending stage asset loads (MDL materials, textures) drain."""
+    for i in range(max_updates):
+        app.update()
+        _, _, total = ctx.get_stage_loading_status()
+        if i >= min_updates and total == 0:
+            return i + 1
+    return max_updates
+
+
+def _emitter_mask(
+    pts_w: np.ndarray, light_pts: Sequence[Sequence[float]], size_xy: Sequence[float], margin_m: float = 0.05
+) -> np.ndarray:
+    """True where a world hit point lies on a ceiling RectLight panel footprint (z > 3.40 m)."""
+    m = np.zeros(len(pts_w), dtype=bool)
+    hx = 0.5 * float(size_xy[0]) + margin_m
+    hy = 0.5 * float(size_xy[1]) + margin_m
+    up = pts_w[:, 2] > 3.40
+    for lx, ly, _ in light_pts:
+        m |= up & (np.abs(pts_w[:, 0] - lx) <= hx) & (np.abs(pts_w[:, 1] - ly) <= hy)
+    return m
+
+
+def _bake_navmesh_on_usd(usd_path: Path, floor_bounds: Sequence[float], app: Any, log: Any) -> Dict[str, Any]:
+    """Optional non-blocking navmesh bake diagnostic (Step 3 readiness), run after ALL renders.
+
+    Reuses the Step 0 P7 helper (probe_step0/common.configure_and_bake_navmesh, cm settings of probe_step0_a.yaml).
+    The volume spans z in [-1, 3] m so the top of the ceiling slab (z = 3.75 m) is excluded.
+    """
     t0 = time.perf_counter()
     try:
-        import omni.anim.navigation.core as nav
         import omni.kit.app
+        import omni.usd
 
-        inav = nav.acquire_interface()
-        inav.start_navmesh_baking()
-        app = omni.kit.app.get_app()
-        t_lim = time.perf_counter() + 60.0
-        while inav.is_navmesh_baking() and time.perf_counter() < t_lim:
-            app.update()
-        dt = time.perf_counter() - t0
-        ok = bool(inav.get_navmesh() is not None)
-        log(f"[step2] navmesh bake diagnostic: ok={ok} in {dt:.2f} s")
-        return {"attempted": True, "ok": ok, "wall_s": round(dt, 2)}
+        sys.path.insert(0, str(REPO_ROOT / "fb2_isaac" / "scripts" / "probe_step0"))
+        import common as probe_common  # noqa: E402
+
+        ext_mgr = omni.kit.app.get_app().get_extension_manager()
+        for ext in ("omni.anim.navigation.bundle", "omni.anim.navigation.core"):
+            ext_mgr.set_extension_enabled_immediate(ext, True)
+        with open(REPO_ROOT / "fb2_isaac" / "configs" / "probe_step0_a.yaml", "r", encoding="utf-8") as f:
+            nav_cfg = dict(yaml.safe_load(f)["navmesh"])
+        nav_cfg["volume_height_m"] = 4.0
+        nav_cfg["volume_padding_xy_m"] = 0.0
+        min_x, max_x, min_y, max_y = [float(v) for v in floor_bounds]
+        ctx = omni.usd.get_context()
+        ctx.open_stage(str(usd_path))
+        stage = ctx.get_stage()
+        _wait_stage_loaded(app, ctx)
+        res = probe_common.configure_and_bake_navmesh(
+            stage,
+            {"navmesh": nav_cfg, "stage": {"floor_min_xy": [min_x, min_y], "floor_max_xy": [max_x, max_y], "floor_z": 0.0}},
+            app,
+        )
+        res["wall_s"] = round(time.perf_counter() - t0, 2)
+        log(f"[step2] navmesh bake diagnostic ({usd_path.name}): {res}")
+        return res
     except Exception as exc:
         dt = time.perf_counter() - t0
-        log(f"[step2] navmesh bake diagnostic skipped/failed ({dt:.2f} s): {exc}")
-        return {"attempted": True, "ok": False, "wall_s": round(dt, 2), "error": str(exc)}
+        log(f"[step2] navmesh bake diagnostic failed ({usd_path.name}, {dt:.2f} s): {exc}")
+        return {"success": False, "wall_s": round(dt, 2), "error": str(exc)}
 
 
 def run_one_mode(
@@ -193,6 +234,7 @@ def run_one_mode(
     bake_navmesh: bool,
     rep_mod: Any,
     log: Any,
+    app: Any = None,
 ) -> Dict[str, Any]:
     import omni.usd
 
@@ -216,6 +258,9 @@ def run_one_mode(
     build_info = build_corner_stage(
         stage, cfg, fb2_assets_dir, props=props_mode, env=env_mode, root_url=root_url, log=log
     )
+    if app is not None:
+        n_upd = _wait_stage_loaded(app, ctx)
+        log(f"[step2] ({props_mode}) stage loaded after {n_upd} updates")
 
     footprint_json = None
     if props_mode == "b1b2":
@@ -313,6 +358,12 @@ def run_one_mode(
     (nv_dir / "depth_f32").mkdir(parents=True, exist_ok=True)
 
     novel_records: List[Dict[str, Any]] = []
+    lcfg = cfg["lighting"]
+    rect_xy = lcfg.get("rect_light_size_xy_m", [1.2, 0.6])
+    light_pts = compute_ceiling_light_positions_isaac(
+        spacing_m=float(lcfg.get("rect_light_spacing_m", 4.0)),
+        z_m=float(lcfg.get("rect_light_z_m", float(cfg["scene"]["wall_height_m"]) - 0.06)),
+    )
     pitch_rad = math.radians(float(cam_cfg["pitch_up_deg"]))
     roll_rad = math.radians(float(cam_cfg.get("roll_deg", 0.0)))
     z_cam = float(cam_cfg["height_m"])
@@ -348,10 +399,19 @@ def run_one_mode(
         xc = (uu - K[0, 2]) * z_d / K[0, 0]
         yc = (vv - K[1, 2]) * z_d / K[1, 1]
         zw = R_cv[2, 0] * xc + R_cv[2, 1] * yc + R_cv[2, 2] * z_d + pc[2]
-        non_emitter = hit_mask & (zw <= 3.40)
+        xw = R_cv[0, 0] * xc + R_cv[0, 1] * yc + R_cv[0, 2] * z_d + pc[0]
+        yw = R_cv[1, 0] * xc + R_cv[1, 1] * yc + R_cv[1, 2] * z_d + pc[1]
+        pw = np.stack((xw, yw, zw), axis=-1).reshape(-1, 3)
+        emitter = _emitter_mask(pw, light_pts, rect_xy).reshape(H, W) & hit_mask
+        # S4 gate population: every pixel except ceiling light emitter footprints (void pixels counted as S2 failures)
+        non_emitter = ~emitter
         sat_or_black = (rgb_01.max(axis=-1) > 0.97) | (rgb_01.max(axis=-1) < 0.03)
         sat_black_frac = float(sat_or_black[non_emitter].mean()) if non_emitter.any() else 1.0
         mean_lum = float(lum[non_emitter].mean()) if non_emitter.any() else 0.0
+        # Diagnostic only (Gemini's first version): whole ceiling (z_hit > 3.40 m) excluded
+        no_ceiling = hit_mask & (zw <= 3.40)
+        sat_black_frac_noceil = float(sat_or_black[no_ceiling].mean()) if no_ceiling.any() else 1.0
+        mean_lum_noceil = float(lum[no_ceiling].mean()) if no_ceiling.any() else 0.0
 
         novel_records.append(
             {
@@ -371,6 +431,9 @@ def run_one_mode(
                 "depth_max_m": float(depth[hit_mask].max()) if hit_mask.any() else float("nan"),
                 "mean_luminance_255": mean_lum,
                 "sat_or_black_frac": sat_black_frac,
+                "emitter_pixels": int(emitter.sum()),
+                "diag_noceiling_mean_luminance_255": mean_lum_noceil,
+                "diag_noceiling_sat_or_black_frac": sat_black_frac_noceil,
             }
         )
 
@@ -390,7 +453,7 @@ def run_one_mode(
     depth_ann.detach([rp])
     rp.destroy()
 
-    nav_diag = _try_bake_navmesh(log) if bake_navmesh else {"attempted": False}
+    nav_diag = {"attempted": False, "note": "baked after all renders in main() when --bake-navmesh"}
     wall_total = time.perf_counter() - t_start
 
     summary = {
@@ -459,7 +522,16 @@ def main() -> int:
                 bake_navmesh=bool(args.bake_navmesh),
                 rep_mod=rep,
                 log=lambda s: print(s, flush=True),
+                app=app,
             )
+        if args.bake_navmesh:
+            for m in modes:
+                results[m]["navmesh_diag"] = _bake_navmesh_on_usd(
+                    Path(results[m]["usd_path"]),
+                    results[m]["build_info"]["floor_bounds_isaac"],
+                    app,
+                    lambda s: print(s, flush=True),
+                )
 
         summary_path = out_dir / "step2_sim_summary.json"
         with open(summary_path, "w", encoding="utf-8") as f:
