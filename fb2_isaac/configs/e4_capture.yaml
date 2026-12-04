@@ -45,8 +45,8 @@ stage:
   wall_mdl_fallback: "NVIDIA/Materials/vMaterials_2/Masonry/Facade_Brick_Grey.mdl"
   wall_albedo_fallback: [0.48, 0.44, 0.39]
 
-  dome_intensity: 550.0
-  overhead_light_intensity: 350.0
+  dome_intensity: 750.0
+  overhead_light_intensity: 450.0
 
 camera:
   width: 640

@@ -446,7 +446,7 @@ class ProceduralRig:
         for side, key, jkey in (("left", "l_sh_abd", "left_shoulder"), ("right", "r_sh_abd", "right_shoulder")):
             best_d, best_e = 0.0, 1e9
             ax, sgn = self.axes[key]
-            for d in np.linspace(-25.0, 25.0, 26):
+            for d in np.linspace(-65.0, 65.0, 66):
                 self._apply_deltas({self.j_idx[jkey]: [(ax, sgn * float(d))]})
                 n2, p2 = common.extract_usd_skel_world_joints(self.stage, self.skelroot, self.skeleton)
                 a2 = p6._compute_arm_torso_angles_deg(n2, p2)[0 if side == "left" else 1]
