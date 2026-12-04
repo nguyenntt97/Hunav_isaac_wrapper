@@ -377,8 +377,9 @@ def check_symmetry(env, agent_cfg, out: dict) -> None:
     q_mirr[0] = mirror_go2_actions(q_orig[0], perm_t, sign_t)
     v_zero = torch.zeros_like(q0)
 
+    env_origins = env.scene.env_origins.torch if hasattr(env.scene.env_origins, "torch") else env.scene.env_origins
     root_air = robot.data.default_root_state.torch.clone()
-    root_air[:, :3] = env.scene.env_origins.torch + torch.tensor([0.0, 0.0, 1.0], device=env.device)
+    root_air[:, :3] = env_origins + torch.tensor([0.0, 0.0, 1.0], device=env.device)
     root_air[:, 3:7] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=env.device)
     root_air[:, 7:] = 0.0
 
@@ -448,7 +449,7 @@ def check_symmetry(env, agent_cfg, out: dict) -> None:
     ang_w_m = ang_w * torch.tensor([-1.0, 1.0, -1.0], device=env.device)
 
     rs_orig = robot.data.default_root_state.torch.clone()
-    rs_orig[:, :3] = env.scene.env_origins.torch + torch.tensor([0.0, 0.0, 0.38], device=env.device)
+    rs_orig[:, :3] = env_origins + torch.tensor([0.0, 0.0, 0.38], device=env.device)
     rs_orig[:, 3:7] = q_base
     rs_orig[:, 7:10] = lin_w
     rs_orig[:, 10:13] = ang_w
