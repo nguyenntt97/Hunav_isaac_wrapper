@@ -76,7 +76,7 @@ capture:
   apose_target_arm_deg: 38.0
   apose_min_arm_deg: 30.0
   apose_max_arm_deg: 46.0
-  target_inner_leg_gap_m: 0.175
+  target_inner_leg_gap_m: 0.160
   min_inner_leg_gap_m: 0.15
   max_inner_leg_gap_m: 0.20
   border_margin_px: 2
