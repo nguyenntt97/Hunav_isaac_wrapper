@@ -565,8 +565,8 @@ def compute_frame_motion(i: int, cfg: Dict[str, Any]) -> Tuple[str, float, Dict[
     u_r = max(0.0, -s) ** 1.5
     d_r = max(0.0, s)
     p = {
-        "l_hip_flx": 28.0 * u_l - 5.0 * d_l,
-        "r_hip_flx": 28.0 * u_r - 5.0 * d_r,
+        "l_hip_flx": 28.0 * u_l - 2.0 * d_l,
+        "r_hip_flx": 28.0 * u_r - 2.0 * d_r,
         "l_kn_flx": 4.0 + 44.0 * u_l,
         "r_kn_flx": 4.0 + 44.0 * u_r,
         "l_ank_plt": 10.0 * u_l,
@@ -580,7 +580,7 @@ def compute_frame_motion(i: int, cfg: Dict[str, Any]) -> Tuple[str, float, Dict[
         "sp_yaw": 3.0 * s,
         "sp_roll": 2.5 * s,
     }
-    pelvis_lat_m = 0.012 * s
+    pelvis_lat_m = 0.004 * s
     return "B", yaw, p, pelvis_lat_m
 
 
