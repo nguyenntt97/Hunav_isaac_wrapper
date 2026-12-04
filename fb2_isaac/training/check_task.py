@@ -295,10 +295,13 @@ def check_friction_randomization(env, out: dict) -> None:
         return
     print("\n===== e. sampled friction randomization check =====")
     robot = env.scene["robot"]
-    mats = robot.root_physx_view.get_material_properties()
+    mats = robot.root_view.get_material_properties()
     if hasattr(mats, "torch"):
-        mats = mats.torch
-    mats = mats.detach().cpu()
+        mats = mats.torch.detach().cpu()
+    elif hasattr(mats, "numpy"):
+        mats = torch.as_tensor(mats.numpy())
+    else:
+        mats = mats.detach().cpu()
     static_f = mats[..., 0]
     dynamic_f = mats[..., 1]
     rest = mats[..., 2]
